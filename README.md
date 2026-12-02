@@ -16,8 +16,8 @@ One handheld "master remote" built on an ESP32 with physical joysticks. You pick
 
 | Sketch | Stack | Use |
 |---|---|---|
-| [`firmware/BT_Gamepad_Select_BP32`](firmware/BT_Gamepad_Select_BP32) | Bluepad32 (BTstack) | **Current.** Lists Classic and BLE gamepads, keyboards and mice. You pick one in the Serial Monitor; it connects and prints sticks and buttons. Includes `[diag]` connection diagnostics. |
-| [`firmware/BLE_Scan_NimBLE`](firmware/BLE_Scan_NimBLE) | NimBLE-Arduino 2.x | BLE only. Lists every BLE device, connects to the chosen one, prints its HID reports. Can't see Classic-Bluetooth pads. |
+| [`firmware/BT_Gamepad_Select_BP32`](firmware/BT_Gamepad_Select_BP32) | Bluepad32 (BTstack) | **Use this one for the X10.** Lists Classic and BLE gamepads, keyboards and mice. You pick one in the Serial Monitor; it connects and prints sticks and buttons. Includes `[diag]` connection diagnostics. |
+| [`firmware/BLE_Scan_NimBLE`](firmware/BLE_Scan_NimBLE) | NimBLE-Arduino 2.x | BLE only. Lists every BLE device, connects to the chosen one, prints its HID reports. **Can't see the EasySMX X10** or other Classic-Bluetooth pads. Not needed for step 1. |
 
 ### Build: Bluepad32 sketch (Arduino IDE)
 
@@ -27,6 +27,8 @@ One handheld "master remote" built on an ESP32 with physical joysticks. You pick
 2. **Boards Manager**: install `esp32` and `esp32_bluepad32`.
 3. **Board**: *ESP32 + Bluepad32 Arduino → ESP32 Dev Module*.
 4. Upload, then open the Serial Monitor at **115200** baud.
+
+Build verified on 2 Dec 2026 with arduino-cli and esp32-bluepad32 4.1.0 (FQBN `esp32-bluepad32:esp32:esp32`): 720 KB flash (54%), 89 KB RAM.
 
 Serial commands: `s` scan · `1`,`2`… connect · `l` list · `x` cancel · `d` disconnect · `i` status · `f` forget pairings · `r` raw reports · `v` Bluepad32 log · `h` help
 

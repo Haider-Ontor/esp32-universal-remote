@@ -25,7 +25,9 @@
     h         help
 
   BLE only: the ESP32 Arduino core has no Classic-Bluetooth HID host, so
-  Classic-only pads (e.g. the X10 in NS / Switch mode) will not show up.
+  Classic pads will NOT show up. That includes the EasySMX X10 in BT mode
+  (it copies the Classic Xbox One S pad). For the X10 use
+  firmware/BT_Gamepad_Select_BP32 (Bluepad32 board) instead.
 */
 
 #include <NimBLEDevice.h>
@@ -36,7 +38,7 @@
 
 // Stop the build on the Bluepad32 board package instead of crash-looping at boot.
 #if defined(CONFIG_BLUEPAD32_PLATFORM_CUSTOM) || defined(CONFIG_BLUEPAD32_PLATFORM_ARDUINO) || defined(CONFIG_BT_CONTROLLER_ONLY)
-#error "Wrong board: select Tools > Board > esp32 > ESP32 Dev Module (not 'ESP32 + Bluepad32 Arduino') for this NimBLE sketch."
+#error "This is the BLE-only NimBLE sketch. It cannot see the EasySMX X10 (Classic Bluetooth). For the X10 use firmware/BT_Gamepad_Select_BP32 on this Bluepad32 board. Only if you really want this BLE-only sketch: Tools > Board > esp32 > ESP32 Dev Module."
 #endif
 
 // ------------------------------------------------------------------ settings
@@ -218,6 +220,9 @@ static void printBanner() {
   Serial.println("==============================================================");
   Serial.println(" ESP32 Universal Remote - step 1: BLE scan, select, connect");
   Serial.println("==============================================================");
+  Serial.println(" BLE ONLY. Classic-Bluetooth pads, including the EasySMX X10");
+  Serial.println(" in BT mode, will NOT appear. For the X10 use the Bluepad32");
+  Serial.println(" sketch BT_Gamepad_Select_BP32 with the Bluepad32 board.");
   Serial.println(" EasySMX X10: rear switch to BT, then hold Home for 3 s until");
   Serial.println(" the LED flashes fast (pairing mode). Then type s and Enter.");
   Serial.println(" If the pad was paired to your PC or phone before, switch off");
