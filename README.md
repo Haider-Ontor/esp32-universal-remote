@@ -2,7 +2,7 @@
 
 One handheld **master remote** built on an ESP32 with physical joysticks. You pick a mode and it acts as the remote for a custom electronics project, a TV or an air conditioner, over **Bluetooth, Wi-Fi, RF or IR**. It can also **scan and read** signals on each of those.
 
-The project is built one step at a time. **Step 1, a Bluetooth gamepad link, is working:** the ESP32 scans for Bluetooth gamepads, you pick one from the Serial Monitor, and it connects and streams the sticks and buttons.
+The project is built one step at a time. **Step 1, a Bluetooth gamepad link, is working:** the ESP32 scans for Bluetooth gamepads, you pick one from the Serial Monitor, and it connects and streams the sticks and buttons. **Step 2 uses that link to drive a two-motor car.**
 
 ---
 
@@ -14,6 +14,7 @@ The project is built one step at a time. **Step 1, a Bluetooth gamepad link, is 
 - [Quick start](#quick-start)
 - [Serial commands](#serial-commands)
 - [Example session](#example-session)
+- [Driving a car (step 2)](#driving-a-car-step-2)
 - [How it works](#how-it-works)
 - [Troubleshooting](#troubleshooting)
 - [Acknowledgements](#acknowledgements)
@@ -25,7 +26,8 @@ The project is built one step at a time. **Step 1, a Bluetooth gamepad link, is 
 | Step | Feature | State |
 |---|---|---|
 | 1 | Bluetooth gamepad link: scan Classic + BLE, pick a device over Serial, connect, read sticks and buttons | ✅ Working with the EasySMX X10 (2 Dec 2026) |
-| 2 | Map sticks and buttons to remote actions; mode selection | Planned |
+| 2 | Drive a two-motor car (L298N): RT forward, LT reverse, left stick steers | 🧪 Built and compiles (2 Dec 2026); not yet tested on the car |
+| 2b | More remote actions; mode selection | Planned |
 | 3 | IR: send and learn (TV / AC codes) | Planned |
 | 4 | RF (433 MHz): send and scan | Planned |
 | 5 | Wi-Fi: control and scanning | Planned |
@@ -46,15 +48,18 @@ The project is built one step at a time. **Step 1, a Bluetooth gamepad link, is 
 
 ```
 firmware/
-├── BT_Gamepad_Select_BP32/    ← main sketch: Bluepad32, Classic + BLE  (use this)
+├── BT_Gamepad_Select_BP32/    ← step 1: connect a pad, print its sticks/buttons (Bluepad32)
 │   └── BT_Gamepad_Select_BP32.ino
+├── BT_Car_Drive_BP32/         ← step 2: drive a 2-motor car through an L298N (Bluepad32)
+│   └── BT_Car_Drive_BP32.ino
 └── BLE_Scan_NimBLE/           ← BLE-only scanner (NimBLE), kept for BLE devices
     └── BLE_Scan_NimBLE.ino
 notes/
-└── 01-bt-gamepad-link.md      ← step-1 findings, decisions and debugging log
+├── 01-bt-gamepad-link.md      ← step-1 findings, decisions and debugging log
+└── 02-car-drive.md            ← step-2 design: mixing, safety, tuning
 ```
 
-The two sketches need **different board packages** and are not interchangeable. See [Troubleshooting](#troubleshooting).
+Both `BT_…_BP32` sketches use the **Bluepad32 board**. `BLE_Scan_NimBLE` needs the **plain esp32 board**. They are not interchangeable; see [Troubleshooting](#troubleshooting).
 
 ---
 
@@ -142,6 +147,62 @@ L(   0,   0) R(   0,   0) LT 1023 RT    0  D-pad N  | -
 
 ---
 
+## Driving a car (step 2)
+
+`firmware/BT_Car_Drive_BP32` drives a **two-motor (tank / differential) car** through an **L298N**. The ESP32 sits on the car, and the gamepad talks to it over Bluetooth. It uses the same board, the same pairing steps and the same Serial commands as step 1.
+
+### Controls
+
+| Pad | Action |
+|---|---|
+| **RT** | Forward. The harder you press, the faster. |
+| **LT** | Reverse, also proportional. Pressing both triggers cancels out. |
+| **Left stick ← →** | Steer. When stopped, the car turns on the spot. |
+| **Menu** | **Arm** the motors (both triggers must be released). |
+| **B** | **Stop** and disarm. |
+| **D-pad ↑ / ↓** | Speed limit +10 % / −10 % (starts at 50 %) |
+
+### Wiring (L298N → ESP32 DevKit V1)
+
+| L298N | ESP32 | |
+|---|---|---|
+| ENA | GPIO 32 | left motor speed (PWM) |
+| IN1 / IN2 | GPIO 33 / GPIO 25 | left motor direction, motor on OUT1/OUT2 |
+| ENB | GPIO 13 | right motor speed (PWM) |
+| IN3 / IN4 | GPIO 26 / GPIO 27 | right motor direction, motor on OUT3/OUT4 |
+| GND | GND | **a common ground is required** |
+
+- **Remove the ENA/ENB jumpers** on the L298N, or the ESP32 can't control the speed.
+- Power the motors from the battery (L298N **+12V/VS**), not from the ESP32's USB. Motor current spikes will reset the board.
+- The pins avoid the ESP32's boot-strapping pins (0, 2, 5, 12, 15) and GPIO 14, which pulses at boot. Change them under *car settings* in the sketch if needed.
+
+### Safety built in
+
+- The motors **stay off until Menu is pressed**, after every connect and reconnect. **B** stops immediately.
+- **Controller lost**, or **no data for 1 s** (`FAILSAFE_MS`): the motors stop, and the car disarms if the controller disconnects. A failsafe is needed because a Classic Bluetooth link can take up to ~20 s to time out on its own.
+- Speed changes are **ramped** (`RAMP_MS` = 250 ms from stop to full) to protect the L298N and the battery.
+
+### First run
+
+1. Upload with the Bluepad32 board, open the Serial Monitor, and connect the pad (`s`, then its number). The first time only, do `f` first.
+2. **Lift the wheels off the ground.** Type `t`: each wheel runs forward, then backward, in turn.
+   - A wheel spins the wrong way → set `INVERT_LEFT` or `INVERT_RIGHT` to `true`.
+   - Left and right swapped → swap the two pin groups.
+3. Press **Menu**, then squeeze **RT** gently. The Monitor shows `[car] left +NN %   right +NN %`.
+4. On the floor, start with the 50 % limit and raise it with D-pad ↑.
+
+### Tuning (top of the sketch)
+
+| Setting | Default | Change it if… |
+|---|---|---|
+| `MIN_DUTY` | 90 / 255 | the motors hum but don't move at low throttle (raise it) or jump too hard (lower it) |
+| `TURN_GAIN` | 0.7 | steering feels too sharp or too lazy |
+| `STEER_DEADZONE`, `TRIGGER_DEADZONE` | 60 / 512, 30 / 1023 | the car creeps with the stick centred |
+| `RAMP_MS` | 250 ms | you want snappier or smoother acceleration |
+| `FAILSAFE_MS` | 1000 ms | the car stops while you **hold** a trigger steady. Check `i` → *pad updates/s*: if it drops to 0 while holding, raise this value. |
+
+---
+
 ## How it works
 
 - **Bluepad32 + BTstack.** The standard ESP32 Arduino core can't act as host for a Classic-Bluetooth gamepad. The `esp32_bluepad32` board package replaces the Bluetooth stack with BTstack and adds gamepad drivers, including Xbox. It handles Classic (BR/EDR) and BLE pads the same way.
@@ -163,6 +224,9 @@ L(   0,   0) R(   0,   0) LT 1023 RT    0  D-pad N  | -
 | `multiple definition of uni_log` | A Bluepad32 version where the log functions aren't weak | Set `MUTE_BLUEPAD32_LOGS` to `0` at the top of the sketch |
 | Connects but nothing prints when moving sticks | No reports reaching the decoder | Check `[diag] raw reports` (or type `i`). `0` means the pad isn't sending. Use `r` to view the raw bytes and `v` for Bluepad32's log. |
 | Pad worked before, now fails to pair | Stale pairing keys on one side | `f` on the ESP32, then put the pad back in pairing mode |
+| Car sketch: wheels hum but don't turn | `MIN_DUTY` too low, or the battery is weak | Raise `MIN_DUTY`; check the battery voltage under load |
+| Car sketch: ESP32 resets when the motors start | Motors powered from the ESP32's USB, or no common ground | Power the L298N from the battery; connect L298N GND to ESP32 GND |
+| Car sketch: `[car] FAILSAFE` while holding a trigger steady | The pad only sends reports when something changes | Raise `FAILSAFE_MS` (see Tuning) |
 | Serial port "access denied" | Another program (e.g. the IDE's Serial Monitor) has the port open | Close it, then retry |
 
 More detail on how these were found is in [`notes/01-bt-gamepad-link.md`](notes/01-bt-gamepad-link.md).
