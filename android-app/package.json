@@ -1,0 +1,20 @@
+{
+  "name": "esp32-car-remote",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Android app (APK) for the ESP32 BLE car - wraps app/index.html with native Bluetooth LE",
+  "scripts": {
+    "build": "node build-www.mjs",
+    "sync": "npm run build && npx cap sync android",
+    "apk": "npm run sync && cd android && ./gradlew assembleDebug"
+  },
+  "dependencies": {
+    "@capacitor-community/bluetooth-le": "8.4.0",
+    "@capacitor/android": "8.6.3",
+    "@capacitor/core": "8.6.3"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "8.6.3",
+    "esbuild": "0.28.2"
+  }
+}

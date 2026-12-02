@@ -1,0 +1,1227 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#0b0f14">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>ESP32 Car Remote</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230b0f14'/%3E%3Ccircle cx='20' cy='38' r='11' fill='none' stroke='%233fb6ff' stroke-width='4'/%3E%3Ccircle cx='20' cy='38' r='5' fill='%233fb6ff'/%3E%3Ccircle cx='44' cy='38' r='11' fill='none' stroke='%233fb6ff' stroke-width='4'/%3E%3Ccircle cx='48' cy='36' r='5' fill='%233fb6ff'/%3E%3Crect x='24' y='12' width='16' height='8' rx='3' fill='%2322c55e'/%3E%3C/svg%3E">
+<link rel="apple-touch-icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230b0f14'/%3E%3Ccircle cx='20' cy='38' r='11' fill='none' stroke='%233fb6ff' stroke-width='4'/%3E%3Ccircle cx='44' cy='38' r='11' fill='none' stroke='%233fb6ff' stroke-width='4'/%3E%3C/svg%3E">
+<!--
+  ESP32 Universal Remote - step 2c: phone app for the BLE car
+  (firmware/BLE_App_Car_NimBLE). One file, no build step, no internet needed
+  once loaded.
+
+  Runs in Chrome on Android (Web Bluetooth). Must be opened over https://
+  (e.g. GitHub Pages) - Chrome blocks Bluetooth on http:// and file:// pages,
+  localhost excepted. On iPhone use the Bluefy browser.
+  "Demo" drives a simulated car, so the UI can be tried anywhere.
+-->
+<style>
+  :root {
+    --bg: #0b0f14; --panel: #121922; --panel2: #18212c; --line: #263243;
+    --text: #e6edf3; --muted: #8b98a9; --accent: #3fb6ff; --accent2: #1e88e5;
+    --ok: #2ecc71; --warn: #f5a524; --bad: #ff4d4f; --armed: #22c55e;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; height: 100%; background: var(--bg); color: var(--text);
+    font: 14px/1.3 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    overflow: hidden; user-select: none; -webkit-user-select: none;
+    -webkit-touch-callout: none; touch-action: none; overscroll-behavior: none;
+  }
+  body {
+    display: grid; grid-template-rows: auto 1fr; height: 100vh; height: 100dvh;
+    padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  }
+  button { font: inherit; color: inherit; border: 0; cursor: pointer; touch-action: manipulation; }
+  .num { font-variant-numeric: tabular-nums; }
+  .lbl { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .06em; }
+
+  /* ---------------------------------------------------------------- top bar */
+  #bar {
+    display: flex; align-items: center; gap: 10px; padding: 6px 10px;
+    background: var(--panel); border-bottom: 1px solid var(--line); min-height: 48px;
+  }
+  .pill {
+    display: flex; align-items: center; gap: 8px; padding: 7px 14px 7px 10px; border-radius: 999px;
+    background: var(--panel2); border: 1px solid var(--line); font-weight: 600; white-space: nowrap;
+    max-width: 38vw; overflow: hidden; text-overflow: ellipsis;
+  }
+  .pill svg { width: 18px; height: 18px; flex: none; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); flex: none; }
+  .pill.idle { background: var(--accent2); border-color: var(--accent2); }
+  .pill.idle .dot { background: #fff; }
+  .pill.busy .dot { background: var(--warn); animation: pulse .8s infinite alternate; }
+  .pill.on .dot { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+  @keyframes pulse { to { opacity: .25; } }
+  .stats { display: flex; gap: 14px; flex: 1; justify-content: center; min-width: 0; }
+  .stat { display: flex; flex-direction: column; align-items: center; line-height: 1.15; }
+  .stat .v { font-weight: 600; font-size: 15px; white-space: nowrap; }
+  .bars { display: inline-flex; align-items: flex-end; gap: 2px; height: 14px; margin-right: 5px; vertical-align: -1px; }
+  .bars i { width: 4px; background: var(--line); border-radius: 1px; }
+  .bars i:nth-child(1) { height: 25%; } .bars i:nth-child(2) { height: 50%; }
+  .bars i:nth-child(3) { height: 75%; } .bars i:nth-child(4) { height: 100%; }
+  .bars i.on { background: var(--ok); }
+  .batt { display: flex; align-items: center; gap: 8px; }
+  .battIcon { position: relative; width: 34px; height: 16px; border: 2px solid var(--muted); border-radius: 4px; }
+  .battIcon::after { content: ""; position: absolute; right: -5px; top: 3px; width: 3px; height: 6px; background: var(--muted); border-radius: 0 2px 2px 0; }
+  #battFill { position: absolute; left: 1px; top: 1px; bottom: 1px; width: 0; border-radius: 2px; background: var(--ok); transition: width .4s; }
+  .batt.warn #battFill { background: var(--warn); } .batt.bad #battFill { background: var(--bad); }
+  .batt.bad .v { color: var(--bad); }
+  .iconBtn { width: 40px; height: 40px; border-radius: 12px; background: var(--panel2); border: 1px solid var(--line); display: grid; place-items: center; flex: none; }
+  .iconBtn svg { width: 20px; height: 20px; }
+
+  /* ------------------------------------------------------------ main deck */
+  #deck { display: grid; grid-template-columns: 1fr minmax(310px, 1.15fr) 1fr; gap: 8px; padding: 8px; min-height: 0; }
+  body.mode-single #deck { grid-template-columns: minmax(310px, 1.25fr) 1fr; }
+  body.mode-single #zoneL { display: none; }
+
+  .stickZone {
+    position: relative; border-radius: 18px; overflow: hidden; touch-action: none; min-height: 0;
+    background: radial-gradient(ellipse at center, #121c27 0%, #0d131a 75%); border: 1px dashed var(--line);
+  }
+  .stickZone.active { border-color: rgba(63, 182, 255, .5); }
+  .stickLabel { position: absolute; top: 10px; left: 0; right: 0; text-align: center; pointer-events: none; }
+  .readout { position: absolute; bottom: 8px; left: 0; right: 0; text-align: center; font-size: 18px; font-weight: 600; pointer-events: none; color: var(--muted); }
+  .stickZone.active .readout { color: var(--text); }
+  .base {
+    position: absolute; left: 0; top: 0; border-radius: 50%; pointer-events: none;
+    border: 2px solid rgba(63, 182, 255, .28);
+    background: radial-gradient(circle, rgba(63, 182, 255, .10), rgba(63, 182, 255, .02) 70%);
+    transition: transform .12s ease-out;
+  }
+  .stickZone.active .base { transition: none; }
+  .track { position: absolute; border-radius: 999px; background: rgba(63, 182, 255, .10); border: 1px solid rgba(63, 182, 255, .18); display: none; }
+  .stickZone[data-axes="y"] .track { display: block; left: 34%; right: 34%; top: -2px; bottom: -2px; }
+  .stickZone[data-axes="x"] .track { display: block; top: 34%; bottom: 34%; left: -2px; right: -2px; }
+  .knob {
+    position: absolute; left: 50%; top: 50%; width: 46%; height: 46%; margin: -23% 0 0 -23%; border-radius: 50%;
+    background: radial-gradient(circle at 35% 30%, #8fd8ff, var(--accent2) 70%);
+    box-shadow: 0 4px 16px rgba(30, 136, 229, .55), inset 0 -3px 6px rgba(0, 0, 0, .25);
+    transition: transform .12s ease-out;
+  }
+  .stickZone.active .knob { transition: none; }
+
+  #center { display: flex; flex-direction: column; gap: 8px; min-height: 0; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 8px 10px; }
+  #statusCard { display: flex; align-items: center; gap: 10px; }
+  .state { font-weight: 800; font-size: 17px; letter-spacing: .04em; padding: 5px 10px; border-radius: 8px; white-space: nowrap; background: var(--panel2); color: var(--muted); }
+  .state.armed { background: rgba(34, 197, 94, .16); color: var(--armed); }
+  .state.warn { background: rgba(245, 165, 36, .16); color: var(--warn); animation: pulse .5s infinite alternate; }
+  .state.idle { color: var(--text); }
+  #msg { flex: 1; color: var(--muted); font-size: 13px; line-height: 1.25; min-width: 0; }
+  #msg.alert { color: var(--warn); } #msg.bad { color: var(--bad); } #msg.good { color: var(--ok); }
+
+  .row { display: flex; gap: 8px; }
+  .bigBtn { flex: 1; height: 58px; border-radius: 14px; font-weight: 800; font-size: 16px; letter-spacing: .05em; position: relative; overflow: hidden; }
+  #armBtn { flex: 1.8; background: var(--panel2); border: 2px solid var(--line); }
+  #armBtn .armFill { position: absolute; left: 0; top: 0; bottom: 0; width: 0; background: rgba(34, 197, 94, .35); }
+  #armBtn.holding .armFill { width: 100%; transition: width .5s linear; }
+  #armBtn span.t { position: relative; }
+  #armBtn.armed { background: var(--armed); border-color: var(--armed); color: #04210f; }
+  #armBtn:disabled { opacity: .45; }
+  #stopBtn { background: var(--bad); color: #fff; box-shadow: 0 0 0 0 rgba(255, 77, 79, .5); }
+  #stopBtn:active { transform: scale(.97); }
+  .primary { background: var(--accent2); color: #fff; }
+  .secondary { background: var(--panel2); border: 1px solid var(--line); }
+
+  .adj { flex: 1 1 0; min-width: 0; display: grid; grid-template-columns: 40px 1fr 40px; align-items: center; gap: 6px; padding: 5px 6px; }
+  .adj .mid { display: flex; flex-direction: column; align-items: center; min-width: 0; line-height: 1.1; }
+  .adj .lbl { font-size: 10px; }
+  .adj button { width: 40px; height: 36px; border-radius: 10px; background: var(--panel2); border: 1px solid var(--line); font-size: 16px; font-weight: 700; }
+  .adj button:active { background: var(--line); }
+  .adj .val { font-weight: 700; font-size: 15px; white-space: nowrap; }
+
+  #telemCard { flex: 1; display: grid; grid-template-columns: auto 1fr; gap: 12px; min-height: 0; }
+  .wheels { display: flex; gap: 10px; align-items: stretch; }
+  .wheelCol { display: flex; flex-direction: column; align-items: center; gap: 3px; min-height: 0; }
+  .wheel { position: relative; width: 22px; flex: 1; min-height: 40px; background: #0d131a; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+  .wheel::after { content: ""; position: absolute; left: 0; right: 0; top: 50%; height: 1px; background: var(--muted); opacity: .6; }
+  .wheel .fill { position: absolute; left: 0; right: 0; height: 0; background: var(--ok); }
+  .wheel.rev .fill { background: var(--warn); }
+  .wheel.brk { border-color: var(--bad); background: rgba(255, 77, 79, .25); }
+  .wheelCol .num { font-size: 12px; font-weight: 600; width: 38px; text-align: center; }
+  .sensors { display: flex; flex-direction: column; justify-content: space-around; gap: 4px; min-width: 0; }
+  .sensor { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; border-bottom: 1px solid var(--line); padding-bottom: 3px; }
+  .sensor:last-child { border-bottom: 0; }
+  .sensor .name { color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .sensor .v { font-weight: 700; font-size: 16px; white-space: nowrap; }
+  .sensor .v small { color: var(--muted); font-weight: 500; font-size: 12px; margin-left: 2px; }
+  .sensor.none .v { color: var(--muted); font-weight: 500; }
+
+  .hidden { display: none !important; }
+  body.native #fsBtn, body.native .webOnly { display: none !important; }
+
+  /* portrait: status on top, both sticks below */
+  @media (orientation: portrait) {
+    #bar { flex-wrap: wrap; }
+    .pill { flex: 1; max-width: none; }
+    .stats { order: 3; flex-basis: 100%; justify-content: space-between; gap: 6px; }
+    .stat .v { font-size: 13px; }
+    .battIcon { width: 26px; height: 14px; }
+    #deck { grid-template-columns: 1fr 1fr; grid-template-rows: auto 1fr; }
+    #center { grid-row: 1; grid-column: 1 / -1; }
+    #zoneL { grid-row: 2; grid-column: 1; }
+    #zoneR { grid-row: 2; grid-column: 2; }
+    body.mode-single #deck { grid-template-columns: 1fr; }
+    body.mode-single #zoneR { grid-column: 1; }
+    #telemCard { min-height: 120px; }
+  }
+  @media (max-height: 380px) and (orientation: landscape) {
+    .bigBtn { height: 50px; } #statusCard { padding: 6px 8px; } .adj { padding: 4px 8px; } .adj button { height: 30px; }
+  }
+
+  /* ------------------------------------------------------------ settings */
+  #sheet {
+    position: fixed; inset: 0; z-index: 10; background: rgba(6, 9, 13, .97); overflow-y: auto; touch-action: pan-y;
+    padding: calc(env(safe-area-inset-top) + 10px) calc(env(safe-area-inset-right) + 14px) calc(env(safe-area-inset-bottom) + 20px) calc(env(safe-area-inset-left) + 14px);
+  }
+  #sheet input, #sheet select { user-select: text; -webkit-user-select: text; }
+  .sheetHead { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+  .sheetHead h2 { margin: 0; font-size: 20px; }
+  .cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 12px; }
+  .sec h3 { margin: 0 0 8px; font-size: 13px; color: var(--accent); text-transform: uppercase; letter-spacing: .08em; }
+  .sec p.hint { margin: 2px 0 8px; color: var(--muted); font-size: 12px; }
+  .field { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 4px 10px; padding: 7px 0; border-bottom: 1px solid var(--line); }
+  .field:last-child { border-bottom: 0; }
+  .field label { font-weight: 600; }
+  .field output { font-weight: 700; color: var(--accent); min-width: 64px; text-align: right; }
+  .field input[type=range] { grid-column: 1 / -1; width: 100%; accent-color: var(--accent2); height: 28px; }
+  .field small { grid-column: 1 / -1; color: var(--muted); font-size: 12px; }
+  .toggle { width: 24px; height: 24px; accent-color: var(--accent2); }
+  .seg { display: flex; background: var(--panel2); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+  .seg button { flex: 1; padding: 9px 6px; background: transparent; font-weight: 600; }
+  .seg button.on { background: var(--accent2); color: #fff; }
+  .sensorRow { display: grid; grid-template-columns: 1.4fr .8fr .8fr .6fr; gap: 6px; padding: 5px 0; }
+  .sensorRow input { width: 100%; min-width: 0; padding: 8px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel2); color: var(--text); font: inherit; }
+  .sensorHead { display: grid; grid-template-columns: 1.4fr .8fr .8fr .6fr; gap: 6px; }
+  .btnRow { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
+  .btnRow button { padding: 10px 14px; border-radius: 10px; font-weight: 600; }
+  .danger { background: rgba(255, 77, 79, .15); border: 1px solid rgba(255, 77, 79, .5); color: #ffb3b4; }
+  .kv { display: grid; grid-template-columns: auto 1fr; gap: 3px 12px; font-size: 13px; }
+  .kv span:nth-child(odd) { color: var(--muted); }
+  .disabledSec { opacity: .45; pointer-events: none; }
+</style>
+</head>
+<body class="mode-dual">
+
+<header id="bar">
+  <button id="connBtn" class="pill idle" aria-label="Connection">
+    <span class="dot"></span>
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 7l10 10-5 5V2l5 5L7 17"/></svg>
+    <span id="connText">Connect</span>
+  </button>
+  <div class="stats">
+    <div class="stat"><span class="lbl">Signal</span><span class="v num"><span class="bars" id="sigBars"><i></i><i></i><i></i><i></i></span><span id="rssi">-</span></span></div>
+    <div class="stat"><span class="lbl">Latency</span><span class="v num" id="ping">-</span></div>
+    <div class="stat"><span class="lbl">Link</span><span class="v num" id="link">-</span></div>
+    <div class="stat"><span class="lbl">Battery</span>
+      <span class="v batt num" id="battBox"><span class="battIcon"><span id="battFill"></span></span><span id="battText">-</span></span>
+    </div>
+  </div>
+  <button id="fsBtn" class="iconBtn" aria-label="Full screen">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/></svg>
+  </button>
+  <button id="setBtn" class="iconBtn" aria-label="Settings">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><circle cx="12" cy="12" r="8.2" stroke-width="3.2" stroke-dasharray="3.2 3.24"/><circle cx="12" cy="12" r="6" stroke-width="2"/><circle cx="12" cy="12" r="2.2" stroke-width="2"/></svg>
+  </button>
+</header>
+
+<main id="deck">
+  <section class="stickZone" id="zoneL" data-axes="y">
+    <div class="stickLabel lbl" id="labelL">Throttle</div>
+    <div class="base"><div class="track"></div><div class="knob"></div></div>
+    <div class="readout num" id="valL">0</div>
+  </section>
+
+  <section id="center">
+    <div class="card" id="statusCard">
+      <div id="state" class="state">OFFLINE</div>
+      <div id="msg">Tap Connect and choose ESP32-Car.</div>
+    </div>
+
+    <div class="row" id="offlineRow">
+      <button class="bigBtn primary" id="connBig">CONNECT</button>
+      <button class="bigBtn secondary" id="demoBtn">DEMO</button>
+    </div>
+    <div class="row hidden" id="driveRow">
+      <button class="bigBtn" id="armBtn"><span class="armFill"></span><span class="t" id="armText">HOLD TO ARM</span></button>
+      <button class="bigBtn" id="stopBtn">STOP</button>
+    </div>
+
+    <div class="row">
+      <div class="card adj">
+        <button data-adj="speed" data-d="-10" aria-label="Slower">&minus;</button>
+        <span class="mid"><span class="lbl">Speed</span><span class="val num" id="speedVal">-</span></span>
+        <button data-adj="speed" data-d="10" aria-label="Faster">+</button>
+      </div>
+      <div class="card adj">
+        <button data-adj="trim" data-d="-1" aria-label="Trim left">&#9664;</button>
+        <span class="mid" id="trimMid" title="Tap to reset trim"><span class="lbl">Trim</span><span class="val num" id="trimVal">-</span></span>
+        <button data-adj="trim" data-d="1" aria-label="Trim right">&#9654;</button>
+      </div>
+    </div>
+
+    <div class="card" id="telemCard">
+      <div class="wheels">
+        <div class="wheelCol"><span class="lbl">L</span><div class="wheel" id="wheelL"><div class="fill"></div></div><span class="num" id="wheelLv">-</span></div>
+        <div class="wheelCol"><span class="lbl">R</span><div class="wheel" id="wheelR"><div class="fill"></div></div><span class="num" id="wheelRv">-</span></div>
+      </div>
+      <div class="sensors" id="sensors"></div>
+    </div>
+  </section>
+
+  <section class="stickZone" id="zoneR" data-axes="x">
+    <div class="stickLabel lbl" id="labelR">Steer</div>
+    <div class="base"><div class="track"></div><div class="knob"></div></div>
+    <div class="readout num" id="valR">0</div>
+  </section>
+</main>
+
+<div id="sheet" class="hidden" role="dialog" aria-label="Settings">
+  <div class="sheetHead">
+    <h2>Settings</h2>
+    <button class="bigBtn primary" id="closeSheet" style="flex:none;height:44px;padding:0 22px">Done</button>
+  </div>
+  <div class="cols">
+    <div class="card sec">
+      <h3>Connection</h3>
+      <div class="kv" id="linkInfo"></div>
+      <div class="btnRow">
+        <button class="secondary" id="sheetConnect">Connect</button>
+        <button class="secondary" id="sheetDemo">Demo car</button>
+        <button class="danger" id="sheetDisconnect">Disconnect</button>
+      </div>
+    </div>
+
+    <div class="card sec" id="carSec">
+      <h3>Car (saved on the ESP32)</h3>
+      <p class="hint" id="carHint">Connect to change these.</p>
+      <div class="field"><label for="cSpeed">Speed limit</label><output id="oSpeed"></output><input type="range" id="cSpeed" min="10" max="100" step="5"></div>
+      <div class="field"><label for="cTrim">Trim (balance)</label><output id="oTrim"></output><input type="range" id="cTrim" min="-30" max="30" step="1">
+        <small>Car drifts left on a straight line: move right (+ slows the right wheel). Drifts right: move left.</small></div>
+      <div class="field"><label for="cTurn">Steering strength</label><output id="oTurn"></output><input type="range" id="cTurn" min="20" max="100" step="5"></div>
+      <div class="field"><label for="cMinDuty">Motor start PWM</label><output id="oMinDuty"></output><input type="range" id="cMinDuty" min="0" max="200" step="5">
+        <small>Lowest PWM that still turns the wheels. Raise it if small stick moves only make the motors hum.</small></div>
+      <div class="field"><label for="cRamp">Acceleration ramp</label><output id="oRamp"></output><input type="range" id="cRamp" min="0" max="1000" step="50"></div>
+      <div class="field"><label for="cFailsafe">Failsafe after</label><output id="oFailsafe"></output><input type="range" id="cFailsafe" min="100" max="1000" step="50">
+        <small>No data from the phone for this long: the car brakes.</small></div>
+      <div class="field"><label for="cInvL">Invert left motor</label><input type="checkbox" class="toggle" id="cInvL"></div>
+      <div class="field"><label for="cInvR">Invert right motor</label><input type="checkbox" class="toggle" id="cInvR"></div>
+      <div class="btnRow"><button class="danger" id="cReset">Reset car settings</button></div>
+    </div>
+
+    <div class="card sec">
+      <h3>Driving (this phone)</h3>
+      <div class="field" style="grid-template-columns:1fr"><label>Control mode</label>
+        <div class="seg" id="modeSeg">
+          <button data-mode="dual">Two sticks</button><button data-mode="single">One stick</button><button data-mode="tank">Tank</button>
+        </div>
+        <small id="modeHint"></small>
+      </div>
+      <div class="field"><label for="aDead">Stick deadzone</label><output id="oDead"></output><input type="range" id="aDead" min="0" max="20" step="1"></div>
+      <div class="field"><label for="aExpo">Expo (fine control near centre)</label><output id="oExpo"></output><input type="range" id="aExpo" min="0" max="80" step="5"></div>
+      <div class="field"><label for="aFloat">Floating sticks (centre where you touch)</label><input type="checkbox" class="toggle" id="aFloat"></div>
+      <div class="field"><label for="aHaptics">Vibration feedback</label><input type="checkbox" class="toggle" id="aHaptics"></div>
+      <div class="field webOnly"><label for="aWake">Keep screen on while connected</label><input type="checkbox" class="toggle" id="aWake"></div>
+      <div class="field"><label for="aLow">Low battery warning</label><output id="oLow"></output><input type="range" id="aLow" min="5" max="50" step="5"></div>
+    </div>
+
+    <div class="card sec">
+      <h3>Sensor tiles</h3>
+      <p class="hint">The car sends three sensor slots (firmware: readSensors()). Name them here; shown value = raw &times; scale.</p>
+      <div class="sensorHead lbl"><span>Name</span><span>Unit</span><span>Scale</span><span>Dec.</span></div>
+      <div id="sensorEdit"></div>
+    </div>
+  </div>
+</div>
+
+<!-- Protocol: must match firmware/BLE_App_Car_NimBLE. Pure functions, also used by the tests. -->
+<script id="proto">
+const PROTO = (() => {
+  const SVC = '7e1a0001-3c5d-4b8e-9f21-6a4c2d8e1b70';
+  const CTRL = '7e1a0002-3c5d-4b8e-9f21-6a4c2d8e1b70';
+  const TELEM = '7e1a0003-3c5d-4b8e-9f21-6a4c2d8e1b70';
+  const CFG = '7e1a0004-3c5d-4b8e-9f21-6a4c2d8e1b70';
+  const F = { ARM: 1, STOP: 2, TANK: 4 };
+  const ST = { ARMED: 1, FAILSAFE: 2, CENTRE: 4, BRAKING: 8, ARM_REFUSED: 16, NO_BATTERY: 32, TANK: 64 };
+  const SENSOR_NONE = 32767, WHEEL_BRAKE = -128;
+  const CFG_DEFAULTS = { maxSpeed: 60, trim: 0, turn: 70, minDuty: 90, rampMs: 250, invertL: false, invertR: false, failsafeMs: 300 };
+  const REASONS = ['', 'STOP pressed', 'disarmed from the app', 'no data from the phone for 2 s',
+    'motor watchdog: car loop stalled', 'phone link was lost', 'car just started', 'motor direction changed'];
+  const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+
+  // CONTROL, 8 bytes: A5 seq flags A(int16) B(int16) aux
+  function encodeControl(seq, flags, a, b, aux = 0) {
+    const dv = new DataView(new ArrayBuffer(8));
+    dv.setUint8(0, 0xA5); dv.setUint8(1, seq & 255); dv.setUint8(2, flags & 255);
+    dv.setInt16(3, clamp(Math.round(a), -1000, 1000), true);
+    dv.setInt16(5, clamp(Math.round(b), -1000, 1000), true);
+    dv.setUint8(7, aux & 255);
+    return dv.buffer;
+  }
+  // TELEMETRY, 20 bytes (layout in the firmware's sendTelemetry())
+  function decodeTelemetry(dv) {
+    if (!dv || dv.byteLength < 20 || dv.getUint8(0) !== 0x5A) return null;
+    const st = dv.getUint8(1), pct = dv.getUint8(6), rssi = dv.getInt8(9);
+    const sensor = o => { const v = dv.getInt16(o, true); return v === SENSOR_NONE ? null : v; };
+    return {
+      armed: !!(st & ST.ARMED), failsafe: !!(st & ST.FAILSAFE), centre: !!(st & ST.CENTRE),
+      braking: !!(st & ST.BRAKING), armRefused: !!(st & ST.ARM_REFUSED), noBattery: !!(st & ST.NO_BATTERY),
+      tank: !!(st & ST.TANK), seq: dv.getUint8(2), reason: dv.getUint8(3),
+      mv: dv.getUint16(4, true), pct: pct === 255 ? null : pct,
+      left: dv.getInt8(7), right: dv.getInt8(8), rssi: rssi === 0 ? null : rssi,
+      rxRate: dv.getUint8(10), maxSpeed: dv.getUint8(11), trim: dv.getInt8(12),
+      sensors: [sensor(13), sensor(15), sensor(17)], cfgRev: dv.getUint8(19),
+    };
+  }
+  function encodeTelemetry(t) {  // used by the demo car and the tests
+    const dv = new DataView(new ArrayBuffer(20));
+    const st = (t.armed ? ST.ARMED : 0) | (t.failsafe ? ST.FAILSAFE : 0) | (t.centre ? ST.CENTRE : 0) |
+      (t.braking ? ST.BRAKING : 0) | (t.armRefused ? ST.ARM_REFUSED : 0) | (t.pct == null ? ST.NO_BATTERY : 0) | (t.tank ? ST.TANK : 0);
+    dv.setUint8(0, 0x5A); dv.setUint8(1, st); dv.setUint8(2, t.seq & 255); dv.setUint8(3, t.reason || 0);
+    dv.setUint16(4, t.pct == null ? 0 : t.mv, true); dv.setUint8(6, t.pct == null ? 255 : t.pct);
+    dv.setInt8(7, t.left); dv.setInt8(8, t.right); dv.setInt8(9, t.rssi || 0);
+    dv.setUint8(10, clamp(t.rxRate, 0, 255)); dv.setUint8(11, t.maxSpeed); dv.setInt8(12, t.trim);
+    [13, 15, 17].forEach((o, i) => dv.setInt16(o, t.sensors[i] == null ? SENSOR_NONE : t.sensors[i], true));
+    dv.setUint8(19, t.cfgRev & 255);
+    return dv;
+  }
+  // CONFIG, 8 bytes: 01 speed trim(int8) turn minDuty ramp/10 flags failsafe/10
+  function clampConfig(c) {
+    return {
+      maxSpeed: clamp(Math.round(c.maxSpeed), 10, 100), trim: clamp(Math.round(c.trim), -30, 30),
+      turn: clamp(Math.round(c.turn), 20, 100), minDuty: clamp(Math.round(c.minDuty), 0, 200),
+      rampMs: clamp(Math.round(c.rampMs / 10) * 10, 0, 1000), invertL: !!c.invertL, invertR: !!c.invertR,
+      failsafeMs: clamp(Math.round(c.failsafeMs / 10) * 10, 100, 1000),
+    };
+  }
+  function encodeConfig(c) {
+    const b = new Uint8Array(8);
+    b[0] = 1; b[1] = c.maxSpeed; b[2] = c.trim & 255; b[3] = c.turn; b[4] = c.minDuty;
+    b[5] = Math.round(c.rampMs / 10); b[6] = (c.invertL ? 1 : 0) | (c.invertR ? 2 : 0); b[7] = Math.round(c.failsafeMs / 10);
+    return b.buffer;
+  }
+  function decodeConfig(dv) {
+    if (!dv || dv.byteLength < 8 || dv.getUint8(0) !== 1) return null;
+    const f = dv.getUint8(6);
+    return { maxSpeed: dv.getUint8(1), trim: dv.getInt8(2), turn: dv.getUint8(3), minDuty: dv.getUint8(4),
+      rampMs: dv.getUint8(5) * 10, invertL: !!(f & 1), invertR: !!(f & 2), failsafeMs: dv.getUint8(7) * 10 };
+  }
+  const RESET_CONFIG = new Uint8Array([0xFE]).buffer;
+  // Li-ion cell voltage -> %, same table as the firmware (used by the demo car)
+  function liionPercent(v) {
+    const V = [3.30, 3.45, 3.60, 3.68, 3.74, 3.79, 3.84, 3.90, 3.97, 4.06, 4.15, 4.20];
+    const P = [0, 5, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100];
+    if (v <= V[0]) return 0;
+    if (v >= V[V.length - 1]) return 100;
+    let i = 1; while (v > V[i]) i++;
+    return Math.round(P[i - 1] + (v - V[i - 1]) / (V[i] - V[i - 1]) * (P[i] - P[i - 1]));
+  }
+  // The car's mixing (computeTargets() in the firmware), used by the demo car.
+  function mix(a, b, tank, cfg) {
+    a = clamp(a, -1000, 1000) / 1000; b = clamp(b, -1000, 1000) / 1000;
+    let l, r;
+    if (tank) { l = a; r = b; } else {
+      const s = b * cfg.turn / 100; l = a + s; r = a - s;
+      const m = Math.max(Math.abs(l), Math.abs(r)); if (m > 1) { l /= m; r /= m; }
+    }
+    const t = cfg.trim / 100;
+    if (t > 0) r *= 1 - t; else l *= 1 + t;
+    const k = cfg.maxSpeed / 100;
+    return [l * k, r * k];
+  }
+  return { SVC, CTRL, TELEM, CFG, F, ST, SENSOR_NONE, WHEEL_BRAKE, CFG_DEFAULTS, REASONS, RESET_CONFIG,
+    encodeControl, decodeTelemetry, encodeTelemetry, clampConfig, encodeConfig, decodeConfig, liionPercent, mix };
+})();
+</script>
+
+<script>
+'use strict';
+const $ = s => document.querySelector(s);
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const now = () => performance.now();
+const SEND_HZ = 50;
+
+// ===================================================== app settings (this phone)
+const APP_KEY = 'esp32car.app.v1';
+const APP_DEFAULTS = {
+  mode: 'dual', deadzone: 5, expo: 30, floating: true, haptics: true, wakeLock: true, lowBatt: 20,
+  sensors: [
+    { name: 'Distance', unit: 'cm', scale: 1, dp: 0 },
+    { name: 'Sensor 2', unit: 'mV', scale: 1, dp: 0 },
+    { name: 'Sensor 3', unit: 'mV', scale: 1, dp: 0 },
+  ],
+};
+const S = loadApp();
+function loadApp() {
+  const base = JSON.parse(JSON.stringify(APP_DEFAULTS));
+  try {
+    const v = JSON.parse(localStorage.getItem(APP_KEY) || 'null');
+    if (v) {
+      Object.assign(base, v);
+      base.sensors = APP_DEFAULTS.sensors.map((d, i) => Object.assign({}, d, (v.sensors || [])[i] || {}));
+    }
+  } catch (e) { /* storage blocked: defaults */ }
+  return base;
+}
+function saveApp() { try { localStorage.setItem(APP_KEY, JSON.stringify(S)); } catch (e) { /* ignore */ } }
+function haptic(p) { if (S.haptics && navigator.vibrate) { try { navigator.vibrate(p); } catch (e) { /* ignore */ } } }
+
+// ============================================================ joysticks
+class Stick {
+  constructor(zone) {
+    this.zone = zone; this.base = zone.querySelector('.base');
+    this.axes = 'xy'; this.id = null; this.x = 0; this.y = 0; this.R = 60; this.rect = null;
+    zone.addEventListener('pointerdown', e => this.down(e));
+    zone.addEventListener('pointermove', e => this.move(e));
+    ['pointerup', 'pointercancel', 'lostpointercapture'].forEach(t => zone.addEventListener(t, e => this.up(e)));
+  }
+  setAxes(a) { this.axes = a; this.zone.dataset.axes = a; this.release(); }
+  layout() {
+    this.rect = this.zone.getBoundingClientRect();
+    this.R = Math.max(42, Math.min(this.rect.width, this.rect.height) * 0.31);
+    this.base.style.width = this.base.style.height = (2 * this.R) + 'px';
+    if (this.id === null) this.home();
+  }
+  home() { this.cx = this.rect ? this.rect.width / 2 : 0; this.cy = this.rect ? this.rect.height / 2 : 0; this.draw(); }
+  draw() {
+    this.base.style.transform = `translate(${this.cx - this.R}px, ${this.cy - this.R}px)`;
+    this.base.firstElementChild.nextElementSibling.style.transform = `translate(${this.x * this.R}px, ${-this.y * this.R}px)`;
+  }
+  down(e) {
+    if (this.id !== null) return;
+    e.preventDefault();
+    this.id = e.pointerId;
+    try { this.zone.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
+    this.rect = this.zone.getBoundingClientRect();
+    const px = e.clientX - this.rect.left, py = e.clientY - this.rect.top;
+    if (S.floating) {  // the stick centres where the thumb lands, so touching never jumps the car
+      const m = this.R + 4;
+      if (this.axes !== 'y') this.cx = clamp(px, m, this.rect.width - m);
+      if (this.axes !== 'x') this.cy = clamp(py, m, this.rect.height - m);
+    }
+    this.zone.classList.add('active');
+    this.track(px, py);
+    haptic(6);
+  }
+  move(e) { if (e.pointerId === this.id) this.track(e.clientX - this.rect.left, e.clientY - this.rect.top); }
+  up(e) { if (e.pointerId === this.id) this.release(); }
+  release() { this.id = null; this.x = this.y = 0; this.zone.classList.remove('active'); this.home(); }
+  track(px, py) {
+    let dx = (px - this.cx) / this.R, dy = -(py - this.cy) / this.R;
+    if (this.axes === 'y') dx = 0;
+    if (this.axes === 'x') dy = 0;
+    const m = Math.hypot(dx, dy);
+    if (m > 1) { dx /= m; dy /= m; }
+    this.x = dx; this.y = dy; this.draw();
+  }
+}
+const stickL = new Stick($('#zoneL')), stickR = new Stick($('#zoneR'));
+
+function shape(v) {  // deadzone + expo, -1..1 -> -1..1
+  const dz = S.deadzone / 100, e = S.expo / 100, a = Math.abs(v);
+  if (a <= dz) return 0;
+  let x = (a - dz) / (1 - dz);
+  x = (1 - e) * x + e * x * x * x;
+  return Math.sign(v) * Math.min(1, x);
+}
+
+const MODES = {
+  dual: { L: 'Throttle', R: 'Steer', axL: 'y', axR: 'x', hint: 'Left stick: forward / reverse. Right stick: steer.' },
+  single: { L: '', R: 'Drive', axL: 'y', axR: 'xy', hint: 'One stick: up / down drives, left / right steers.' },
+  tank: { L: 'Left wheel', R: 'Right wheel', axL: 'y', axR: 'y', hint: 'Each stick drives one side, like a tank or a digger.' },
+};
+function applyMode() {
+  const m = MODES[S.mode] || MODES.dual;
+  document.body.classList.remove('mode-dual', 'mode-single', 'mode-tank');
+  document.body.classList.add('mode-' + S.mode);
+  stickL.setAxes(m.axL); stickR.setAxes(m.axR);
+  $('#labelL').textContent = m.L; $('#labelR').textContent = m.R;
+  $('#modeHint').textContent = m.hint;
+  document.querySelectorAll('#modeSeg button').forEach(b => b.classList.toggle('on', b.dataset.mode === S.mode));
+  requestAnimationFrame(() => { stickL.layout(); stickR.layout(); });
+}
+
+function readInputs() {
+  let a = 0, b = 0;
+  if (S.mode === 'single') { a = shape(stickR.y); b = shape(stickR.x); }
+  else if (S.mode === 'tank') { a = shape(stickL.y); b = shape(stickR.y); }
+  else { a = shape(stickL.y); b = shape(stickR.x); }
+  return { a: Math.round(a * 1000), b: Math.round(b * 1000) };
+}
+const pct = v => Math.round(Math.abs(v) / 10);
+function showReadouts(a, b) {
+  const fb = v => v === 0 ? '0' : (v > 0 ? 'FWD ' : 'REV ') + pct(v) + '%';
+  const lr = v => v === 0 ? '0' : (v > 0 ? 'R ' : 'L ') + pct(v) + '%';
+  if (S.mode === 'single') { $('#valR').textContent = `${fb(a)} · ${lr(b)}`; }
+  else if (S.mode === 'tank') { $('#valL').textContent = fb(a); $('#valR').textContent = fb(b); }
+  else { $('#valL').textContent = fb(a); $('#valR').textContent = lr(b); }
+}
+
+// ============================================================ links
+// Android allows one Bluetooth operation at a time, so every GATT call goes
+// through `busy`. A control packet is simply skipped if the link is busy:
+// the next one 20 ms later carries the full stick state anyway.
+class BleLink {
+  constructor() { this.device = null; this.ctrl = this.telem = this.cfg = null; this.busy = false; this.userClose = false; this.isDemo = false; }
+  get name() { return (this.device && this.device.name) || 'ESP32-Car'; }
+  async choose() {
+    this.device = await navigator.bluetooth.requestDevice({
+      filters: [{ services: [PROTO.SVC] }, { namePrefix: 'ESP32-Car' }],
+      optionalServices: [PROTO.SVC],
+    });
+    this.device.addEventListener('gattserverdisconnected', () => this.dropped());
+  }
+  async open() {
+    this.userClose = false;
+    const server = await withTimeout(this.device.gatt.connect(), 10000, 'the car did not answer');
+    const svc = await server.getPrimaryService(PROTO.SVC);
+    this.ctrl = await svc.getCharacteristic(PROTO.CTRL);
+    this.cfg = await svc.getCharacteristic(PROTO.CFG);
+    const telem = await svc.getCharacteristic(PROTO.TELEM);
+    // One shared handler: Chrome may hand back the same object after a reconnect,
+    // and adding the same function twice is ignored (no double updates).
+    if (!this.onValue) this.onValue = e => App.onTelemetry(e.target.value);
+    telem.addEventListener('characteristicvaluechanged', this.onValue);
+    await telem.startNotifications();
+    this.telem = telem;
+  }
+  sendControl(buf) {
+    if (!this.ctrl || this.busy) return false;
+    this.busy = true;
+    const c = this.ctrl;
+    const p = c.writeValueWithoutResponse ? c.writeValueWithoutResponse(buf) : c.writeValue(buf);
+    p.catch(() => { App.stats.errors++; }).finally(() => { this.busy = false; });
+    return true;
+  }
+  async op(fn) {
+    const t0 = now();
+    while (this.busy) { if (now() - t0 > 2000) throw new Error('Bluetooth busy'); await sleep(3); }
+    this.busy = true;
+    try { return await fn(); } finally { this.busy = false; }
+  }
+  readConfig() { return this.op(() => this.cfg.readValue()); }
+  writeConfig(buf) { return this.op(() => (this.cfg.writeValueWithResponse ? this.cfg.writeValueWithResponse(buf) : this.cfg.writeValue(buf))); }
+  close() {
+    this.userClose = true;
+    if (this.device && this.device.gatt.connected) this.device.gatt.disconnect(); else this.dropped();
+  }
+  dropped() {
+    const wasOpen = !!this.ctrl;
+    this.ctrl = this.telem = this.cfg = null; this.busy = false;
+    App.onLinkDown(this.userClose, wasOpen);
+  }
+}
+
+// Android app (APK): the same link over the native Bluetooth LE plugin
+// (@capacitor-community/bluetooth-le), because Android's WebView has no Web
+// Bluetooth. window.NativeBle is set by native-ble.js, which only the APK loads.
+class NativeBleLink {
+  constructor() {
+    this.ble = window.NativeBle.BleClient; this.id = null; this.dev = null;
+    this.up = false; this.downReported = true; this.busy = false; this.userClose = false; this.isDemo = false;
+  }
+  get name() { return (this.dev && this.dev.name) || 'ESP32-Car'; }
+  async choose() {
+    if (!NativeBleLink.ready) {  // asks for the Bluetooth permissions the first time
+      await this.ble.initialize({ androidNeverForLocation: true });
+      NativeBleLink.ready = true;
+    }
+    if (!(await this.ble.isEnabled())) {
+      try { await this.ble.requestEnable(); } catch (e) { /* user said no */ }
+      if (!(await this.ble.isEnabled())) throw new Error('Bluetooth is off - switch it on and try again');
+    }
+    this.dev = await this.ble.requestDevice({ services: [PROTO.SVC], optionalServices: [PROTO.SVC] });
+    this.id = this.dev.deviceId;
+  }
+  async open() {
+    this.userClose = false;
+    await withTimeout(this.ble.connect(this.id, () => this.dropped(), { timeout: 10000 }), 12000, 'the car did not answer');
+    try {  // Android: ask for the low-latency connection interval
+      await this.ble.requestConnectionPriority(this.id, window.NativeBle.ConnectionPriority.CONNECTION_PRIORITY_HIGH);
+    } catch (e) { /* optional */ }
+    await this.ble.startNotifications(this.id, PROTO.SVC, PROTO.TELEM, dv => App.onTelemetry(dv));
+    this.up = true; this.downReported = false;
+  }
+  sendControl(buf) {
+    if (!this.up || this.busy) return false;
+    this.busy = true;
+    this.ble.writeWithoutResponse(this.id, PROTO.SVC, PROTO.CTRL, new DataView(buf))
+      .catch(() => { App.stats.errors++; }).finally(() => { this.busy = false; });
+    return true;
+  }
+  async op(fn) {
+    const t0 = now();
+    while (this.busy) { if (now() - t0 > 2000) throw new Error('Bluetooth busy'); await sleep(3); }
+    this.busy = true;
+    try { return await fn(); } finally { this.busy = false; }
+  }
+  readConfig() { return this.op(() => this.ble.read(this.id, PROTO.SVC, PROTO.CFG)); }
+  writeConfig(buf) { return this.op(() => this.ble.write(this.id, PROTO.SVC, PROTO.CFG, new DataView(buf))); }
+  close() {
+    this.userClose = true;
+    if (!this.id) { this.dropped(); return; }
+    this.ble.disconnect(this.id).catch(() => {}).finally(() => this.dropped());
+  }
+  dropped() {  // from the plugin's disconnect callback and/or close(); reports once
+    const wasOpen = this.up;
+    this.up = false; this.busy = false;
+    if (this.downReported) return;
+    this.downReported = true;
+    App.onLinkDown(this.userClose, wasOpen);
+  }
+}
+
+class DemoLink {
+  constructor() { this.car = new DemoCar(dv => App.onTelemetry(dv)); this.isDemo = true; this.userClose = false; this.name = 'Demo car'; }
+  async choose() {}
+  async open() { this.userClose = false; this.car.start(); }
+  sendControl(buf) { this.car.onControl(new DataView(buf)); return true; }
+  async readConfig() { return new DataView(PROTO.encodeConfig(this.car.cfg)); }
+  async writeConfig(buf) { this.car.onConfig(new DataView(buf)); }
+  close() { this.userClose = true; this.car.stop(); App.onLinkDown(true, true); }
+}
+
+// A simulated car with the same rules as the firmware (arming, failsafe,
+// mixing, trim, ramp), so the app can be tried without hardware.
+class DemoCar {
+  constructor(notify) {
+    this.notify = notify; this.cfg = Object.assign({}, PROTO.CFG_DEFAULTS); this.rev = 0;
+    this.batt = 8.05; this.dist = 90; this.reset();
+  }
+  reset() {
+    this.armed = false; this.fs = false; this.needN = false; this.prevArm = true; this.reason = 6;
+    this.ctl = { seq: 0, flags: 0, a: 0, b: 0 }; this.last = now(); this.L = this.R = this.tL = this.tR = 0;
+    this.brakeUntil = 0; this.rx = 0; this.rxRate = 0; this.refusedUntil = 0;
+  }
+  start() {
+    this.stop(); this.reset();
+    this.timers = [setInterval(() => this.step(), 10), setInterval(() => this.emit(), 100),
+      setInterval(() => { this.rxRate = this.rx; this.rx = 0; }, 1000)];
+  }
+  stop() { (this.timers || []).forEach(clearInterval); this.timers = []; }
+  centred() { return Math.abs(this.ctl.a) <= 60 && Math.abs(this.ctl.b) <= 60; }
+  onControl(dv) {
+    if (dv.getUint8(0) !== 0xA5) return;
+    const k = { seq: dv.getUint8(1), flags: dv.getUint8(2), a: dv.getInt16(3, true), b: dv.getInt16(5, true) };
+    this.ctl = k; this.last = now(); this.rx++;
+    const arm = !!(k.flags & PROTO.F.ARM);
+    if (k.flags & PROTO.F.STOP) { if (this.armed) this.disarm(1); }
+    else if (arm && !this.prevArm) this.arm();
+    else if (!arm && this.armed) this.disarm(2);
+    this.prevArm = arm;
+    this.targets();
+  }
+  arm() {
+    if (this.armed) return;
+    if (!this.centred()) { this.refusedUntil = now() + 1500; return; }
+    this.armed = true; this.fs = false; this.needN = false; this.reason = 0; this.last = now();
+  }
+  disarm(r) { const was = this.armed; this.armed = false; this.fs = false; this.needN = false; this.prevArm = true; this.brake(); if (was) this.reason = r; }
+  brake() { this.tL = this.tR = 0; this.L = this.R = 0; this.brakeUntil = now() + 300; }
+  targets() { [this.tL, this.tR] = PROTO.mix(this.ctl.a, this.ctl.b, !!(this.ctl.flags & PROTO.F.TANK), this.cfg); }
+  onConfig(dv) {
+    let c;
+    if (dv.byteLength >= 1 && dv.getUint8(0) === 0xFE) c = Object.assign({}, PROTO.CFG_DEFAULTS);
+    else { c = PROTO.decodeConfig(dv); if (!c) return; }
+    c = PROTO.clampConfig(c);
+    if (this.armed && (c.invertL !== this.cfg.invertL || c.invertR !== this.cfg.invertR)) this.disarm(7);
+    if (JSON.stringify(c) !== JSON.stringify(this.cfg)) this.rev = (this.rev + 1) & 255;
+    this.cfg = c; this.targets();
+  }
+  step() {
+    const t = now(), silent = t - this.last;
+    if (this.armed && silent > 2000) this.disarm(3);
+    const fs = this.armed && silent > this.cfg.failsafeMs;
+    if (fs && !this.fs) { this.fs = true; this.needN = true; this.brake(); } else if (!fs && this.fs) this.fs = false;
+    if (this.armed && this.needN && !this.fs && this.centred()) this.needN = false;
+    if (t < this.brakeUntil) return;
+    const go = this.armed && !this.fs && !this.needN;
+    const st = this.cfg.rampMs ? 10 / this.cfg.rampMs : 2;
+    const ramp = (c, g) => (g > c + st ? c + st : g < c - st ? c - st : g);
+    this.L = ramp(this.L, go ? this.tL : 0); this.R = ramp(this.R, go ? this.tR : 0);
+    const load = (Math.abs(this.L) + Math.abs(this.R)) / 2;
+    this.batt -= 0.0000015 + load * 0.000012; if (this.batt < 6.9) this.batt = 8.3;
+    this.sag = load * 0.45;
+    this.dist = clamp(this.dist + (Math.random() - 0.5) * 3 - (this.L + this.R) * 0.6, 8, 250);
+  }
+  emit() {
+    const t = now();
+    const braking = t < this.brakeUntil;
+    const w = v => (braking ? PROTO.WHEEL_BRAKE : Math.round(v * 100));
+    const v = this.batt - (this.sag || 0);
+    this.notify(PROTO.encodeTelemetry({
+      armed: this.armed, failsafe: this.fs, centre: this.armed && this.needN, braking,
+      armRefused: t < this.refusedUntil, tank: !!(this.ctl.flags & PROTO.F.TANK), seq: this.ctl.seq,
+      reason: this.reason, mv: Math.round(v * 1000), pct: PROTO.liionPercent(v / 2), left: w(this.L), right: w(this.R),
+      rssi: -52 - Math.round(Math.random() * 9), rxRate: this.rxRate, maxSpeed: this.cfg.maxSpeed, trim: this.cfg.trim,
+      sensors: [Math.round(this.dist), 1640 + Math.round((Math.random() - 0.5) * 40), null], cfgRev: this.rev,
+    }));
+  }
+}
+
+function withTimeout(p, ms, what) {
+  let t;
+  return Promise.race([p, new Promise((_, rej) => { t = setTimeout(() => rej(new Error(what)), ms); })]).finally(() => clearTimeout(t));
+}
+
+// ============================================================ app
+const App = {
+  link: null, conn: 'idle',  // idle | connecting | on | reconnecting
+  carCfg: null, cfgDirty: false, cfgReading: false, lastCfgRev: null, cfgTimer: null,
+  t: null, lastTelemAt: 0, armReq: false, armReqAt: 0, stopUntil: 0, seq: 0, sentAt: new Array(256).fill(0),
+  ping: null, lowWarned: false, wasArmed: false, noteUntil: 0, wakeLock: null,
+  stats: { tx: 0, skipped: 0, errors: 0, telem: 0, txHz: 0, telemHz: 0, lastTx: 0, lastTelem: 0 },
+
+  // ---------------- connection
+  async connect(demo) {
+    if (this.conn === 'connecting' || this.conn === 'reconnecting') return;
+    if (this.link) this.link.close();
+    if (!demo && !window.NativeBle) {
+      const why = bluetoothProblem();
+      if (why) { this.note(why, 'bad'); return; }
+      try { const ok = await navigator.bluetooth.getAvailability(); if (!ok) { this.note('Bluetooth is off or not available on this phone.', 'bad'); return; } } catch (e) { /* older Chrome */ }
+    }
+    const link = demo ? new DemoLink() : (window.NativeBle ? new NativeBleLink() : new BleLink());
+    try {
+      await link.choose();  // the phone's device chooser
+    } catch (e) {
+      const msg = (e && e.message) || String(e);
+      if (!(e && e.name === 'NotFoundError') && !/cancel/i.test(msg)) this.note('Bluetooth: ' + msg, 'bad');
+      return;
+    }
+    this.link = link;
+    this.setConn('connecting');
+    try {
+      await link.open();
+      await this.linkUp();
+    } catch (e) {
+      this.note('Could not connect: ' + e.message, 'bad');
+      if (link === this.link) { link.userClose = true; try { link.close(); } catch (err) { /* ignore */ } }
+      this.setConn('idle');
+    }
+  },
+  async linkUp() {
+    this.armReq = false; this.t = null; this.lastCfgRev = null; this.ping = null; this.lastTelemAt = now();
+    this.setConn('on');
+    this.note(this.link.isDemo ? 'Demo car connected. Hold ARM to drive.' : 'Connected. Centre the sticks and hold ARM.', 'good');
+    haptic([20, 40, 20]);
+    await this.readConfig();
+    this.requestWake();
+  },
+  onLinkDown(userClosed, wasOpen) {
+    this.armReq = false; this.t = null; this.cfgDirty = false;
+    if (this.conn === 'connecting' || this.conn === 'reconnecting') return;  // connect() / reconnect() handle it
+    if (userClosed || !wasOpen || !this.link || this.link.isDemo) {
+      this.setConn('idle'); this.releaseWake();
+      if (!userClosed) this.note('Disconnected.', 'alert');
+      return;
+    }
+    haptic([80, 60, 80]);
+    this.reconnect();
+  },
+  async reconnect() {
+    const link = this.link;
+    for (let i = 1; i <= 10; i++) {
+      if (link !== this.link || link.userClose) return;
+      this.setConn('reconnecting', `Reconnecting (${i})`);
+      this.note('Link lost - the car has stopped. Reconnecting...', 'alert');
+      await sleep(Math.min(400 * i, 2500));
+      if (link !== this.link || link.userClose) return;
+      try { await link.open(); await this.linkUp(); return; } catch (e) { /* try again */ }
+    }
+    this.setConn('idle'); this.releaseWake();
+    this.note('Lost the car. Check its power and tap Connect.', 'bad');
+  },
+  disconnect() { if (this.link) this.link.close(); this.link = null; this.setConn('idle'); this.releaseWake(); },
+  setConn(state, text) {
+    this.conn = state;
+    const pill = $('#connBtn');
+    pill.className = 'pill ' + (state === 'idle' ? 'idle' : state === 'on' ? 'on' : 'busy');
+    $('#connText').textContent = text || (state === 'idle' ? 'Connect' : state === 'connecting' ? 'Connecting...' :
+      state === 'reconnecting' ? 'Reconnecting...' : (this.link ? this.link.name : 'Connected'));
+    const online = state === 'on';
+    $('#offlineRow').classList.toggle('hidden', state !== 'idle');
+    $('#driveRow').classList.toggle('hidden', state === 'idle');
+    $('#armBtn').disabled = !online;
+    if (!online) this.renderOffline();
+    this.renderArm(); renderSheet();
+  },
+
+  // ---------------- control loop (50 Hz)
+  tick() {
+    const { a, b } = readInputs();
+    showReadouts(a, b);
+    if (this.conn !== 'on' || !this.link) return;
+    const t = now();
+    const flags = (this.armReq ? PROTO.F.ARM : 0) | (t < this.stopUntil ? PROTO.F.STOP : 0) | (S.mode === 'tank' ? PROTO.F.TANK : 0);
+    const seq = (this.seq + 1) & 255;
+    if (this.link.sendControl(PROTO.encodeControl(seq, flags, a, b))) {
+      this.seq = seq; this.sentAt[seq] = t; this.stats.tx++;
+    } else this.stats.skipped++;
+  },
+
+  // ---------------- arming
+  armPress() {
+    if (this.conn !== 'on') return;
+    if (this.armReq) { this.armReq = false; this.note('Disarmed.'); haptic(30); this.renderArm(); return; }
+    const btn = $('#armBtn');
+    btn.classList.add('holding');
+    clearTimeout(this.armTimer);
+    this.armTimer = setTimeout(() => {
+      btn.classList.remove('holding');
+      this.armReq = true; this.armReqAt = now();
+      haptic(60); this.renderArm();
+    }, 500);
+  },
+  armCancel() { clearTimeout(this.armTimer); $('#armBtn').classList.remove('holding'); },
+  stop() {
+    this.armCancel(); this.armReq = false; this.stopUntil = now() + 400;
+    haptic([100, 50, 100]); this.note('STOP', 'bad'); this.renderArm();
+  },
+  renderArm() {
+    const btn = $('#armBtn'), armed = !!(this.t && this.t.armed);
+    btn.classList.toggle('armed', armed);
+    $('#armText').textContent = armed ? 'TAP TO DISARM' : (this.armReq ? 'ARMING...' : 'HOLD TO ARM');
+  },
+
+  // ---------------- car settings
+  async readConfig() {
+    if (!this.link || this.cfgReading) return;
+    this.cfgReading = true;
+    try {
+      const rev = this.t ? this.t.cfgRev : null;
+      const c = PROTO.decodeConfig(await this.link.readConfig());
+      if (c && !this.cfgDirty) { this.carCfg = c; if (rev !== null) this.lastCfgRev = rev; renderCar(); }
+    } catch (e) { this.note('Could not read the car settings: ' + e.message, 'alert'); }
+    this.cfgReading = false;
+  },
+  changeCfg(patch, quick) {
+    if (!this.carCfg || this.conn !== 'on') { this.note('Connect to the car first.'); return; }
+    this.carCfg = PROTO.clampConfig(Object.assign({}, this.carCfg, patch));
+    this.cfgDirty = true; renderCar();
+    clearTimeout(this.cfgTimer);
+    this.cfgTimer = setTimeout(() => this.pushCfg(), quick ? 60 : 200);
+  },
+  async pushCfg(raw) {
+    if (!this.link || this.conn !== 'on') { this.cfgDirty = false; return; }
+    try { await this.link.writeConfig(raw || PROTO.encodeConfig(this.carCfg)); }
+    catch (e) { this.note('Setting not saved: ' + e.message, 'bad'); }
+    this.cfgDirty = false;
+    if (raw) this.readConfig();
+  },
+
+  // ---------------- telemetry (10 Hz)
+  onTelemetry(dv) {
+    const t = PROTO.decodeTelemetry(dv);
+    if (!t) return;
+    const tn = now();
+    this.stats.telem++; this.lastTelemAt = tn;
+    const sent = this.sentAt[t.seq];
+    if (sent && tn - sent < 1000) { const rtt = tn - sent; this.ping = this.ping == null ? rtt : this.ping * 0.8 + rtt * 0.2; }
+
+    // The app's ARM switch follows the car: if the car disarmed itself (failsafe,
+    // link loss, refused), drop ARM so the next arm is a fresh, deliberate press.
+    const reasonText = 'Car stopped: ' + (PROTO.REASONS[t.reason] || 'reason ' + t.reason) + '.';
+    if (this.armReq && !t.armed && tn - this.armReqAt > 700) {
+      this.armReq = false;
+      if (t.armRefused) this.note('Not armed: centre both sticks, then hold ARM.', 'alert');
+      else if (t.reason) this.note(reasonText, 'alert');
+      haptic([60, 40, 60]);
+    } else if (!t.armed && this.wasArmed && t.reason && t.reason !== 2) {
+      this.note(reasonText, 'alert'); haptic([60, 40, 60]);  // e.g. STOP pressed
+    }
+    if (t.armed && !this.wasArmed) { this.note('Armed. Drive!', 'good'); haptic(40); }
+    this.wasArmed = t.armed;
+    if (t.failsafe && !(this.t && this.t.failsafe)) haptic([150, 60, 150]);
+
+    if (t.pct != null && t.pct <= S.lowBatt && !this.lowWarned) { this.lowWarned = true; this.note(`Battery low (${t.pct}%).`, 'bad'); haptic([200, 100, 200]); }
+    if (t.pct != null && t.pct > S.lowBatt + 5) this.lowWarned = false;
+
+    this.t = t;
+    if (this.lastCfgRev === null) this.lastCfgRev = t.cfgRev;
+    else if (t.cfgRev !== this.lastCfgRev && !this.cfgDirty && !this.cfgReading) this.readConfig();
+    renderTelemetry(t);
+  },
+
+  // ---------------- messages
+  note(text, kind) {
+    const m = $('#msg');
+    m.textContent = text; m.className = kind || '';
+    this.noteUntil = now() + 4000;
+  },
+  hint() {
+    if (now() < this.noteUntil) return;
+    const m = $('#msg'); m.className = '';
+    const t = this.t;
+    if (this.conn === 'idle') m.textContent = 'Tap Connect and choose ESP32-Car.';
+    else if (this.conn !== 'on') m.textContent = 'Connecting to the car...';
+    else if (!t) m.textContent = 'Waiting for the car...';
+    else if (t.failsafe) m.textContent = 'Link is stalling - the car is braking.';
+    else if (t.armed && t.centre) m.textContent = 'Centre the sticks to drive again.';
+    else if (t.armed) m.textContent = 'STOP brakes at once. Letting go of the sticks stops the car.';
+    else m.textContent = 'Centre the sticks and hold ARM.';
+  },
+  renderOffline() {
+    $('#state').textContent = 'OFFLINE'; $('#state').className = 'state';
+    ['#rssi', '#ping', '#link', '#wheelLv', '#wheelRv'].forEach(s => { $(s).textContent = '-'; });
+    $('#battText').textContent = '-'; $('#battFill').style.width = '0'; $('#battBox').className = 'v batt num';
+    document.querySelectorAll('#sigBars i').forEach(i => i.classList.remove('on'));
+    setWheel('L', 0); setWheel('R', 0);
+    renderSensors(null);
+  },
+
+  // ---------------- screen
+  async requestWake() {
+    if (!S.wakeLock || !('wakeLock' in navigator) || document.hidden) return;
+    try { this.wakeLock = await navigator.wakeLock.request('screen'); } catch (e) { /* not allowed now */ }
+  },
+  releaseWake() { if (this.wakeLock) { this.wakeLock.release().catch(() => {}); this.wakeLock = null; } },
+};
+
+function bluetoothProblem() {
+  if (window.NativeBle) return '';  // Android app: native Bluetooth
+  if (!window.isSecureContext) return 'Bluetooth needs this page on https:// (e.g. GitHub Pages). Try DEMO meanwhile.';
+  if (!navigator.bluetooth) return 'No Web Bluetooth in this browser. Use Chrome on Android (Bluefy on iPhone). DEMO works here.';
+  return '';
+}
+
+// ============================================================ rendering
+function stateOf(t) {
+  if (!t) return ['WAITING', ''];
+  if (t.failsafe) return ['FAILSAFE', 'warn'];
+  if (t.armed && t.centre) return ['CENTRE STICKS', 'warn'];
+  if (t.armed) return ['ARMED', 'armed'];
+  return ['DISARMED', 'idle'];
+}
+function setWheel(side, v) {
+  const w = $('#wheel' + side), f = w.firstElementChild, label = $('#wheel' + side + 'v');
+  if (v === PROTO.WHEEL_BRAKE) { w.className = 'wheel brk'; f.style.height = '0'; label.textContent = 'BRK'; return; }
+  const h = Math.min(50, Math.abs(v) / 2);
+  w.className = 'wheel' + (v < 0 ? ' rev' : '');
+  f.style.height = h + '%';
+  f.style.top = v < 0 ? '50%' : (50 - h) + '%';
+  label.textContent = v === 0 ? '0' : (v > 0 ? '+' : '') + v + '%';
+}
+function fmtSensor(i, raw) {
+  const s = S.sensors[i];
+  if (raw == null) return null;
+  const v = raw * (Number(s.scale) || 1);
+  return v.toFixed(clamp(Number(s.dp) || 0, 0, 3));
+}
+function buildSensors() {
+  $('#sensors').innerHTML = S.sensors.map((s, i) =>
+    `<div class="sensor none" id="sens${i}"><span class="name"></span><span class="v">-</span></div>`).join('');
+  S.sensors.forEach((s, i) => { $('#sens' + i + ' .name').textContent = s.name || 'Sensor ' + (i + 1); });
+}
+function renderSensors(t) {
+  S.sensors.forEach((s, i) => {
+    const el = $('#sens' + i), v = t ? fmtSensor(i, t.sensors[i]) : null;
+    el.classList.toggle('none', v == null);
+    const out = el.querySelector('.v');
+    if (v == null) out.textContent = '-';
+    else { out.textContent = v; const u = document.createElement('small'); u.textContent = s.unit || ''; out.appendChild(u); }
+  });
+}
+function renderTelemetry(t) {
+  const [txt, cls] = stateOf(t);
+  const st = $('#state'); st.textContent = txt; st.className = 'state ' + cls;
+  App.renderArm();
+
+  const bb = $('#battBox');
+  if (t.pct == null) { $('#battText').textContent = 'not wired'; $('#battFill').style.width = '0'; bb.className = 'v batt num'; }
+  else {
+    $('#battText').textContent = `${t.pct}% · ${(t.mv / 1000).toFixed(2)} V`;
+    $('#battFill').style.width = `calc(${t.pct}% - 2px)`;
+    bb.className = 'v batt num' + (t.pct <= S.lowBatt ? ' bad' : t.pct <= 40 ? ' warn' : '');
+  }
+  $('#rssi').textContent = t.rssi == null ? '-' : t.rssi + ' dBm';
+  const bars = t.rssi == null ? 0 : t.rssi >= -60 ? 4 : t.rssi >= -70 ? 3 : t.rssi >= -80 ? 2 : 1;
+  document.querySelectorAll('#sigBars i').forEach((i, k) => i.classList.toggle('on', k < bars));
+
+  setWheel('L', t.left); setWheel('R', t.right);
+  renderSensors(t);
+  if (!App.cfgDirty) { $('#speedVal').textContent = t.maxSpeed + '%'; $('#trimVal').textContent = fmtTrim(t.trim); }
+}
+const fmtTrim = v => (v > 0 ? 'R +' + v : v < 0 ? 'L ' + v : '0') + (v ? '%' : '');
+function renderLinkStats() {
+  if (App.conn !== 'on') return;
+  const t = App.t;
+  $('#ping').textContent = App.ping == null ? '-' : Math.round(App.ping) + ' ms';
+  $('#link').textContent = t ? `${t.rxRate}/${SEND_HZ} Hz` : '-';
+  if (now() - App.lastTelemAt > 1000) {
+    const st = $('#state'); st.textContent = 'NO DATA'; st.className = 'state warn';
+  }
+  if (!$('#sheet').classList.contains('hidden')) renderSheet();
+}
+
+// ============================================================ settings sheet
+const carFields = [
+  ['cSpeed', 'oSpeed', 'maxSpeed', v => v + ' %'],
+  ['cTrim', 'oTrim', 'trim', v => fmtTrim(v)],
+  ['cTurn', 'oTurn', 'turn', v => v + ' %'],
+  ['cMinDuty', 'oMinDuty', 'minDuty', v => v + ' / 255'],
+  ['cRamp', 'oRamp', 'rampMs', v => (v ? v + ' ms' : 'off')],
+  ['cFailsafe', 'oFailsafe', 'failsafeMs', v => v + ' ms'],
+];
+function renderCar() {
+  const c = App.carCfg;
+  $('#speedVal').textContent = c ? c.maxSpeed + '%' : '-';
+  $('#trimVal').textContent = c ? fmtTrim(c.trim) : '-';
+  const usable = !!c && App.conn === 'on';
+  $('#carSec').classList.toggle('disabledSec', !usable);
+  $('#carHint').textContent = usable ? (App.link.isDemo ? 'Demo car: changes apply to the simulation.' : 'Changes apply at once and are saved on the car.') : 'Connect to change these.';
+  if (!c) return;
+  carFields.forEach(([inp, out, key, f]) => {
+    const el = $('#' + inp);
+    if (document.activeElement !== el) el.value = c[key];
+    $('#' + out).textContent = f(c[key]);
+  });
+  $('#cInvL').checked = c.invertL; $('#cInvR').checked = c.invertR;
+}
+const appFields = [
+  ['aDead', 'oDead', 'deadzone', v => v + ' %'],
+  ['aExpo', 'oExpo', 'expo', v => v + ' %'],
+  ['aLow', 'oLow', 'lowBatt', v => v + ' %'],
+];
+function renderApp() {
+  appFields.forEach(([inp, out, key, f]) => { $('#' + inp).value = S[key]; $('#' + out).textContent = f(S[key]); });
+  $('#aFloat').checked = S.floating; $('#aHaptics').checked = S.haptics; $('#aWake').checked = S.wakeLock;
+  $('#sensorEdit').innerHTML = S.sensors.map((s, i) => `<div class="sensorRow" data-i="${i}">
+      <input data-k="name" maxlength="16" aria-label="Sensor ${i + 1} name"><input data-k="unit" maxlength="6" aria-label="Unit">
+      <input data-k="scale" type="number" step="any" inputmode="decimal" aria-label="Scale"><input data-k="dp" type="number" min="0" max="3" inputmode="numeric" aria-label="Decimals"></div>`).join('');
+  document.querySelectorAll('.sensorRow').forEach(row => {
+    const s = S.sensors[row.dataset.i];
+    row.querySelectorAll('input').forEach(inp => { inp.value = s[inp.dataset.k]; });
+  });
+}
+function renderSheet() {
+  const s = App.stats, t = App.t, on = App.conn === 'on';
+  const rows = [
+    ['Car', on ? App.link.name : (App.conn === 'idle' ? 'not connected' : App.conn)],
+    ['Latency', App.ping == null || !on ? '-' : Math.round(App.ping) + ' ms (phone > car > phone)'],
+    ['Packets', on ? `sent ${s.txHz}/s, car got ${t ? t.rxRate : '-'}/s, skipped ${s.skipped}, errors ${s.errors}` : '-'],
+    ['Status', on ? `${s.telemHz}/s from the car` : '-'],
+    ['Last stop', t && t.reason ? PROTO.REASONS[t.reason] : '-'],
+  ];
+  $('#linkInfo').innerHTML = rows.map(() => '<span></span><span></span>').join('');
+  const cells = $('#linkInfo').children;
+  rows.forEach(([k, v], i) => { cells[2 * i].textContent = k; cells[2 * i + 1].textContent = v; });
+  $('#sheetConnect').classList.toggle('hidden', App.conn !== 'idle');
+  $('#sheetDemo').classList.toggle('hidden', App.conn !== 'idle');
+  $('#sheetDisconnect').classList.toggle('hidden', App.conn === 'idle');
+}
+function openSheet() { renderApp(); renderCar(); renderSheet(); $('#sheet').classList.remove('hidden'); }
+function closeSheet() { $('#sheet').classList.add('hidden'); buildSensors(); if (App.t) renderSensors(App.t); applyMode(); }
+
+// ============================================================ wiring
+function bindHold(btn, fn) {  // repeat while held (trim / speed buttons)
+  let timer = null, rep = null;
+  const stop = () => { clearTimeout(timer); clearInterval(rep); };
+  btn.addEventListener('pointerdown', e => { e.preventDefault(); fn(); timer = setTimeout(() => { rep = setInterval(fn, 110); }, 400); });
+  ['pointerup', 'pointercancel', 'pointerleave'].forEach(t => btn.addEventListener(t, stop));
+}
+
+function init() {
+  // Android app: full screen and screen-on are handled natively (MainActivity)
+  if (window.NativeBle) document.body.classList.add('native');
+  document.addEventListener('contextmenu', e => e.preventDefault());
+  buildSensors(); applyMode(); App.setConn('idle'); renderCar();
+
+  $('#connBtn').addEventListener('click', () => (App.conn === 'idle' ? App.connect(false) : openSheet()));
+  $('#connBig').addEventListener('click', () => App.connect(false));
+  $('#demoBtn').addEventListener('click', () => App.connect(true));
+  $('#setBtn').addEventListener('click', openSheet);
+  $('#closeSheet').addEventListener('click', closeSheet);
+  $('#sheetConnect').addEventListener('click', () => { closeSheet(); App.connect(false); });
+  $('#sheetDemo').addEventListener('click', () => { closeSheet(); App.connect(true); });
+  $('#sheetDisconnect').addEventListener('click', () => { App.disconnect(); renderSheet(); renderCar(); });
+
+  const arm = $('#armBtn');
+  arm.addEventListener('pointerdown', e => { e.preventDefault(); App.armPress(); });
+  ['pointerup', 'pointercancel', 'pointerleave'].forEach(t => arm.addEventListener(t, () => App.armCancel()));
+  $('#stopBtn').addEventListener('pointerdown', e => { e.preventDefault(); App.stop(); });
+
+  document.querySelectorAll('[data-adj]').forEach(btn => bindHold(btn, () => {
+    const c = App.carCfg; if (!c) { App.note('Connect to the car first.'); return; }
+    const d = Number(btn.dataset.d);
+    if (btn.dataset.adj === 'speed') App.changeCfg({ maxSpeed: c.maxSpeed + d }, true);
+    else App.changeCfg({ trim: c.trim + d }, true);
+    haptic(8);
+  }));
+  $('#trimMid').addEventListener('click', () => { if (App.carCfg) { App.changeCfg({ trim: 0 }, true); App.note('Trim reset to 0.'); } });
+
+  // car settings
+  carFields.forEach(([inp, out, key, f]) => {
+    const el = $('#' + inp);
+    el.addEventListener('input', () => { $('#' + out).textContent = f(Number(el.value)); App.changeCfg({ [key]: Number(el.value) }); });
+  });
+  $('#cInvL').addEventListener('change', e => App.changeCfg({ invertL: e.target.checked }));
+  $('#cInvR').addEventListener('change', e => App.changeCfg({ invertR: e.target.checked }));
+  let resetArmed = 0;
+  $('#cReset').addEventListener('click', e => {
+    if (now() - resetArmed > 3000) { resetArmed = now(); e.target.textContent = 'Tap again to reset'; return; }
+    resetArmed = 0; e.target.textContent = 'Reset car settings';
+    App.cfgDirty = true; App.pushCfg(PROTO.RESET_CONFIG);
+  });
+
+  // app settings
+  appFields.forEach(([inp, out, key, f]) => {
+    const el = $('#' + inp);
+    el.addEventListener('input', () => { S[key] = Number(el.value); $('#' + out).textContent = f(S[key]); saveApp(); });
+  });
+  $('#aFloat').addEventListener('change', e => { S.floating = e.target.checked; saveApp(); });
+  $('#aHaptics').addEventListener('change', e => { S.haptics = e.target.checked; saveApp(); });
+  $('#aWake').addEventListener('change', e => { S.wakeLock = e.target.checked; saveApp(); if (S.wakeLock && App.conn === 'on') App.requestWake(); else App.releaseWake(); });
+  document.querySelectorAll('#modeSeg button').forEach(b => b.addEventListener('click', () => {
+    if (App.t && App.t.armed) { App.note('Disarm before changing the control mode.', 'alert'); $('#modeHint').textContent = 'Disarm first.'; return; }
+    S.mode = b.dataset.mode; saveApp(); applyMode();
+  }));
+  $('#sensorEdit').addEventListener('input', e => {
+    const row = e.target.closest('.sensorRow'); if (!row) return;
+    const k = e.target.dataset.k, s = S.sensors[row.dataset.i];
+    s[k] = (k === 'scale' || k === 'dp') ? Number(e.target.value) : e.target.value;
+    saveApp();
+  });
+
+  // full screen + landscape
+  $('#fsBtn').addEventListener('click', async () => {
+    try {
+      if (document.fullscreenElement) { await document.exitFullscreen(); return; }
+      await document.documentElement.requestFullscreen({ navigationUI: 'hide' });
+      if (screen.orientation && screen.orientation.lock) await screen.orientation.lock('landscape').catch(() => {});
+    } catch (e) { App.note('Full screen is not available here.'); }
+  });
+
+  // leaving the app stops the car: drop ARM now; the car's failsafe covers the rest
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      App.armCancel();
+      if (App.armReq) { App.armReq = false; App.stopUntil = now() + 400; App.tick(); }
+      stickL.release(); stickR.release();
+    } else if (App.conn === 'on') App.requestWake();
+  });
+
+  const relayout = () => requestAnimationFrame(() => { stickL.layout(); stickR.layout(); });
+  window.addEventListener('resize', relayout);
+  window.addEventListener('orientationchange', relayout);
+
+  setInterval(() => App.tick(), 1000 / SEND_HZ);
+  setInterval(() => { App.hint(); renderLinkStats(); }, 250);
+  setInterval(() => {
+    const s = App.stats;
+    s.txHz = s.tx - s.lastTx; s.lastTx = s.tx; s.telemHz = s.telem - s.lastTelem; s.lastTelem = s.telem;
+  }, 1000);
+
+  const why = bluetoothProblem();
+  if (why) App.note(why, 'alert');
+}
+init();
+</script>
+</body>
+</html>

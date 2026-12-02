@@ -1,0 +1,8 @@
+{
+  "appId": "com.haiderontor.carremote",
+  "appName": "ESP32 Car Remote",
+  "webDir": "www",
+  "android": {
+    "backgroundColor": "#0b0f14"
+  }
+}

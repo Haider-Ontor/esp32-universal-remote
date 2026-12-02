@@ -7,3 +7,8 @@
 *.png binary
 *.ps1 text eol=crlf
 *.ico binary
+
+# Android build files
+gradlew text eol=lf
+*.jar binary
+*.keystore binary

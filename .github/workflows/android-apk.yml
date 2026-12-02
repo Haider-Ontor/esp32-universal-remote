@@ -1,0 +1,68 @@
+# Builds the Android app (APK) for the ESP32 BLE car and publishes it on the
+# "apk-latest" release, so the phone can download it directly.
+# Runs when the app or the Android project changes, or by hand (Actions > Android APK > Run workflow).
+name: Android APK
+
+on:
+  push:
+    paths:
+      - 'app/**'
+      - 'android-app/**'
+      - '.github/workflows/android-apk.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write   # to create / update the release
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: android-app/package-lock.json
+
+      - uses: actions/setup-java@v4   # Capacitor 8 needs JDK 21
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - uses: gradle/actions/setup-gradle@v4   # caches Gradle between runs
+
+      - name: Build the web app and copy it into the Android project
+        working-directory: android-app
+        run: |
+          npm ci
+          npm run build
+          npx cap sync android
+
+      - name: Build the APK
+        working-directory: android-app/android
+        env:
+          VERSION_CODE: ${{ github.run_number }}
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon assembleDebug
+          cp app/build/outputs/apk/debug/app-debug.apk "$GITHUB_WORKSPACE/ESP32-Car-Remote.apk"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ESP32-Car-Remote-apk
+          path: ESP32-Car-Remote.apk
+
+      - name: Publish on the apk-latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          NOTES="ESP32 Car Remote, build ${{ github.run_number }} from ${GITHUB_SHA::7} (branch ${{ github.ref_name }}).
+          On the phone: download ESP32-Car-Remote.apk below, open it, and allow installing from this source when Android asks."
+          if ! gh release view apk-latest >/dev/null 2>&1; then
+            gh release create apk-latest --title "ESP32 Car Remote - latest APK" --notes "$NOTES" --prerelease --target "$GITHUB_SHA"
+          else
+            gh release edit apk-latest --notes "$NOTES"
+          fi
+          gh release upload apk-latest ESP32-Car-Remote.apk --clobber
