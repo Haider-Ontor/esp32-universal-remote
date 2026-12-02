@@ -4,6 +4,8 @@
 
 **Status:** compiles with esp32-bluepad32 4.1.0 (733 KB flash, 55 %). The safety logic was checked in a host simulation. **Not yet tested on the car.**
 
+**Update (2 Dec 2026):** the controls are now remappable. The mapping, deadzones and stick/trigger calibration are stored in the car's flash, and the PC app `tools/controller_mapper` edits them. The defaults below are unchanged. See [`03-controller-mapper.md`](03-controller-mapper.md).
+
 ## Hardware (as stated)
 - The ESP32 DevKit V1 sits **on the car** and drives the motors directly.
 - **Two motors, tank/differential steering.**
@@ -19,7 +21,7 @@
 
 ## Design
 - **Mixing (arcade).**
-  - `drive = RT − LT` after deadzones, in −1…1.
+  - `drive = forward − reverse` (RT − LT by default) after calibration and deadzones, in −1…1.
   - `steer = stickX × TURN_GAIN`.
   - `left = drive + steer`, `right = drive − steer`.
   - Normalise when either value exceeds 1, so the turn ratio is kept.

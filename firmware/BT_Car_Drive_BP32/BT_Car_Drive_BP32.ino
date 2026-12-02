@@ -6,13 +6,16 @@
   step-1 sketch: pick the pad from the Serial Monitor once; after that it
   reconnects by itself when you press Home on the pad.
 
-  Controls
+  Controls (defaults - change them with the PC app tools/controller_mapper)
     RT (right trigger)   forward - the harder you press, the faster
     LT (left trigger)    reverse - the harder you press, the faster
     Left stick, X axis   steer left / right (when stopped: turns on the spot)
-    Menu                 ARM the motors (both triggers released)
+    Menu                 ARM the motors (forward/reverse released)
     B                    STOP and disarm
     D-pad up / down      speed limit +10 % / -10 %   (starts at 50 %)
+  The mapping (which stick/trigger/button does what), deadzones and the
+  calibration of both hall-effect sticks and both pressure triggers are
+  stored in flash (NVS) and survive power cycles.
 
   Connection-loss safety (layers - any one of them stops the car)
     1. Bluetooth link-loss timeout cut from ~20 s (default) to 2 s, so a
@@ -51,6 +54,7 @@
     m 60      speed limit 60 %                t      motor test, wheel by wheel
     p         show/hide gamepad values        i      status
     r / v     raw HID reports / Bluepad32 log h      help
+    @...      machine commands used by the PC mapper app (see handleHostCommand)
 */
 
 #include <Bluepad32.h>
@@ -60,6 +64,8 @@
 #include <math.h>
 #include <esp_arduino_version.h>
 #include <esp_timer.h>
+#include <strings.h>
+#include <Preferences.h>
 
 // ------------------------------------------------------------------ settings
 static const uint32_t DEFAULT_SCAN_SECONDS = 12;  // Classic inquiry is slow: give it 10 s or more
@@ -81,8 +87,8 @@ static const uint8_t  PWM_BITS    = 8;          // duty 0..255
 static const uint32_t PWM_MAX     = (1u << PWM_BITS) - 1;
 static const uint32_t MIN_DUTY    = 90;         // below this the motors only hum; raise if they stall
 
-static const int      TRIGGER_DEADZONE      = 30;    // of 1023: ignore a resting trigger
-static const int      STEER_DEADZONE        = 60;    // of 512: ignore stick drift
+static const uint8_t  DEFAULT_DZ_STICK_PCT  = 12;    // stick deadzone, % of travel (app can change)
+static const uint8_t  DEFAULT_DZ_TRIG_PCT   = 3;     // trigger deadzone, % of travel (app can change)
 static const float    TURN_GAIN             = 0.7f;  // how hard full stick turns (1.0 = max)
 static const int      DEFAULT_MAX_SPEED_PCT = 50;    // speed limit at start (D-pad changes it)
 static const uint32_t RAMP_MS               = 250;   // time to go from stop to full speed
@@ -100,6 +106,32 @@ struct CarMotor {
   uint32_t duty;     // PWM duty actually written to EN (0..PWM_MAX)
   int8_t   dir;      // +1 FWD, -1 REV, 0 coast, 2 brake (as seen at the wheel)
 };
+
+// ------------------------------------------- input mapping (set by the PC app)
+enum : uint8_t { MAP_AX_NONE = 0, MAP_AX_LX, MAP_AX_LY, MAP_AX_RX, MAP_AX_RY, MAP_AX_LT, MAP_AX_RT, MAP_AX_COUNT };
+enum : uint8_t {
+  MAP_BTN_NONE = 0, MAP_BTN_A, MAP_BTN_B, MAP_BTN_X, MAP_BTN_Y, MAP_BTN_LB, MAP_BTN_RB, MAP_BTN_L2, MAP_BTN_R2,
+  MAP_BTN_L3, MAP_BTN_R3, MAP_BTN_HOME, MAP_BTN_VIEW, MAP_BTN_MENU, MAP_BTN_SHARE,
+  MAP_BTN_DUP, MAP_BTN_DDOWN, MAP_BTN_DLEFT, MAP_BTN_DRIGHT, MAP_BTN_COUNT
+};
+static const char* const AXIS_NAMES[MAP_AX_COUNT] = {"NONE", "LX", "LY", "RX", "RY", "LT", "RT"};
+static const char* const BUTTON_NAMES[MAP_BTN_COUNT] = {
+    "NONE", "A", "B", "X", "Y", "LB", "RB", "L2", "R2", "L3", "R3",
+    "HOME", "VIEW", "MENU", "SHARE", "DUP", "DDOWN", "DLEFT", "DRIGHT"};
+
+struct AxisCal {
+  int16_t min, center, max;  // raw Bluepad32 values (sticks: centre between; triggers: centre unused)
+};
+struct CarMap {
+  uint16_t magic;                                     // MAP_MAGIC when valid
+  uint8_t  steer, fwd, rev;                           // MAP_AX_*
+  uint8_t  steerInv, fwdInv, revInv;                  // 1 = flip that stick axis
+  uint8_t  armBtn, stopBtn, speedUpBtn, speedDownBtn; // MAP_BTN_*
+  uint8_t  dzStickPct, dzTrigPct;                     // deadzones, % of travel
+  AxisCal  cal[MAP_AX_COUNT];                         // indexed by MAP_AX_* (0 unused)
+};
+static const uint16_t MAP_MAGIC             = 0xCA02;
+static const int      HOST_PROTOCOL_VERSION = 1;
 
 // --------------------------------------------------------- discovered devices
 struct SeenDevice {
@@ -164,6 +196,15 @@ static volatile bool     g_wdTripped     = false;  // watchdog cut the motors
 static volatile bool     g_lstoApplied   = false;  // link-loss timeout set in BTstack
 static bool              g_lstoAnnounced = false;
 static btstack_context_callback_registration_t g_lstoReg;
+
+// mapping + PC app link
+static CarMap      g_map;
+static Preferences g_prefs;
+static bool        g_mapDirty   = false;  // changed since the last save to flash
+static bool        g_hostStream = false;  // app asked for @PAD / @CAR lines
+static bool        g_hostRaw    = false;  // app asked for @RAW lines
+static uint32_t    g_hostPadMs  = 0;
+static uint32_t    g_hostCarMs  = 0;
 static uint32_t g_rateSampleMs   = 0;
 static uint32_t g_rateSampleCount = 0;
 static uint32_t g_dataRate       = 0;     // controller updates per second
@@ -206,6 +247,10 @@ static report_parse_input_report_fn_t g_origParseRaw                   = nullptr
 // NOTE: keep every type (struct) above the first function in this file.
 // The Arduino IDE auto-inserts function prototypes just before the first
 // function it finds; any type defined below that point breaks the build.
+
+// Functions used before their definition further down.
+static void printMapHuman();
+static void hostPrintConn();
 
 // ------------------------------------------------- Bluepad32 log (muted by default)
 // Bluepad32 prints its internal log through uni_log()/uni_logv(), which it
@@ -393,8 +438,8 @@ static void printDiagnostics() {  // called from loop()
                   g_rawCount == 0 ? "   <- pad is not sending input yet" : "");
   }
 
-  // Raw report bytes, on change, at most 10 per second.
-  if (g_rawMode && g_rawFresh && now - g_rawLastPrintMs >= 100) {
+  // Raw report bytes: human hex lines (r) and/or decimal @RAW lines for the PC app.
+  if ((g_rawMode || g_hostRaw) && g_rawFresh && now - g_rawLastPrintMs >= 50) {
     uint8_t buf[64];
     uint8_t len;
     portENTER_CRITICAL(&g_mux);
@@ -402,14 +447,20 @@ static void printDiagnostics() {  // called from loop()
     memcpy(buf, g_raw, len);
     g_rawFresh = false;
     portEXIT_CRITICAL(&g_mux);
-    if (len != g_rawLastLen || memcmp(buf, g_rawLast, len) != 0) {
+    const bool changed = len != g_rawLastLen || memcmp(buf, g_rawLast, len) != 0;
+    if (g_hostRaw) {
+      Serial.printf("@RAW %u", (unsigned)len);
+      for (uint8_t k = 0; k < len; k++) Serial.printf(" %u", (unsigned)buf[k]);
+      Serial.println();
+    }
+    if (g_rawMode && changed) {
       Serial.printf("RAW %2u B:", (unsigned)len);
       for (uint8_t k = 0; k < len; k++) Serial.printf(" %02X", buf[k]);
       Serial.println();
-      memcpy(g_rawLast, buf, len);
-      g_rawLastLen = len;
-      g_rawLastPrintMs = now;
     }
+    memcpy(g_rawLast, buf, len);
+    g_rawLastLen = len;
+    g_rawLastPrintMs = now;
   }
 
   // Debug log was switched on for the connection; switch it off again.
@@ -450,8 +501,8 @@ static void printBanner() {
   Serial.println("==============================================================");
   Serial.println(" First time: X10 on BT, hold Home 3 s (fast flash), type s,");
   Serial.println(" then its number. After that, Home on the pad reconnects it.");
-  Serial.println(" Menu = arm   RT = forward   LT = reverse   left stick = steer");
-  Serial.println(" B = stop     D-pad up/down = speed limit (starts at 50 %)");
+  Serial.println(" Controls are mapped in flash (PC app: tools/controller_mapper):");
+  printMapHuman();
   printHelp();
 }
 
@@ -574,20 +625,155 @@ static float rampToward(float current, float target, float maxStep) {
   return target;
 }
 
-// ---------------------------------------------------------------- car logic
-static float withDeadzone(int value, int deadzone, int fullScale) {  // -> -1..1
-  const int a = abs(value);
-  if (a <= deadzone) return 0.0f;
-  float x = (float)(a - deadzone) / (float)(fullScale - deadzone);
-  if (x > 1.0f) x = 1.0f;
-  return value < 0 ? -x : x;
+// ------------------------------------------------------------------ mapping
+static void setDefaultMap(CarMap& m) {
+  memset(&m, 0, sizeof(m));
+  m.magic = MAP_MAGIC;
+  m.steer = MAP_AX_LX;
+  m.fwd = MAP_AX_RT;
+  m.rev = MAP_AX_LT;
+  m.armBtn = MAP_BTN_MENU;
+  m.stopBtn = MAP_BTN_B;
+  m.speedUpBtn = MAP_BTN_DUP;
+  m.speedDownBtn = MAP_BTN_DDOWN;
+  m.dzStickPct = DEFAULT_DZ_STICK_PCT;
+  m.dzTrigPct = DEFAULT_DZ_TRIG_PCT;
+  for (int i = MAP_AX_LX; i <= MAP_AX_RY; i++) m.cal[i] = {-512, 0, 511};
+  m.cal[MAP_AX_LT] = {0, 0, 1023};
+  m.cal[MAP_AX_RT] = {0, 0, 1023};
 }
 
-// RT forward, LT reverse (both proportional), left stick X steers.
+static bool isTriggerAxis(uint8_t id) { return id == MAP_AX_LT || id == MAP_AX_RT; }
+
+static bool mapLooksValid(const CarMap& m) {
+  if (m.magic != MAP_MAGIC) return false;
+  if (m.steer >= MAP_AX_COUNT || m.fwd >= MAP_AX_COUNT || m.rev >= MAP_AX_COUNT) return false;
+  if (m.armBtn >= MAP_BTN_COUNT || m.stopBtn >= MAP_BTN_COUNT || m.stopBtn == MAP_BTN_NONE) return false;
+  if (m.speedUpBtn >= MAP_BTN_COUNT || m.speedDownBtn >= MAP_BTN_COUNT) return false;
+  if (m.dzStickPct > 50 || m.dzTrigPct > 50) return false;
+  for (int i = MAP_AX_LX; i < MAP_AX_COUNT; i++) {
+    const AxisCal& c = m.cal[i];
+    if (isTriggerAxis(i) ? !(c.max > c.min) : !(c.min < c.center && c.center < c.max)) return false;
+  }
+  return true;
+}
+
+static int rawAxis(uint8_t id, const PadState& s) {
+  switch (id) {
+    case MAP_AX_LX: return s.lx;
+    case MAP_AX_LY: return s.ly;
+    case MAP_AX_RX: return s.rx;
+    case MAP_AX_RY: return s.ry;
+    case MAP_AX_LT: return s.lt;
+    case MAP_AX_RT: return s.rt;
+    default:        return 0;
+  }
+}
+
+// Calibrated value with deadzone: sticks -1..1, triggers 0..1.
+// (tools/controller_mapper/controller_mapper.py mirrors this exactly.)
+static float axisValue(uint8_t id, const PadState& s) {
+  if (id == MAP_AX_NONE || id >= MAP_AX_COUNT) return 0.0f;
+  const AxisCal& c = g_map.cal[id];
+  const int raw = rawAxis(id, s);
+  if (isTriggerAxis(id)) {
+    const int span = c.max - c.min;
+    if (span <= 0) return 0.0f;
+    float v = (float)(raw - c.min) / (float)span;
+    v = fminf(fmaxf(v, 0.0f), 1.0f);
+    const float dz = (float)g_map.dzTrigPct / 100.0f;
+    return v <= dz ? 0.0f : (v - dz) / (1.0f - dz);
+  }
+  const int d = raw - c.center;
+  const int span = d >= 0 ? (c.max - c.center) : (c.center - c.min);
+  if (span <= 0) return 0.0f;
+  float v = (float)d / (float)span;
+  v = fminf(fmaxf(v, -1.0f), 1.0f);
+  const float dz = (float)g_map.dzStickPct / 100.0f;
+  const float a = fabsf(v);
+  if (a <= dz) return 0.0f;
+  const float out = (a - dz) / (1.0f - dz);
+  return v < 0 ? -out : out;
+}
+
+static float mappedAxis(uint8_t id, uint8_t invert, const PadState& s) {
+  const float v = axisValue(id, s);
+  return invert ? -v : v;
+}
+
+static bool buttonDown(uint8_t id, const PadState& s) {
+  switch (id) {
+    case MAP_BTN_A:      return (s.buttons & BUTTON_A) != 0;
+    case MAP_BTN_B:      return (s.buttons & BUTTON_B) != 0;
+    case MAP_BTN_X:      return (s.buttons & BUTTON_X) != 0;
+    case MAP_BTN_Y:      return (s.buttons & BUTTON_Y) != 0;
+    case MAP_BTN_LB:     return (s.buttons & BUTTON_SHOULDER_L) != 0;
+    case MAP_BTN_RB:     return (s.buttons & BUTTON_SHOULDER_R) != 0;
+    case MAP_BTN_L2:     return (s.buttons & BUTTON_TRIGGER_L) != 0;
+    case MAP_BTN_R2:     return (s.buttons & BUTTON_TRIGGER_R) != 0;
+    case MAP_BTN_L3:     return (s.buttons & BUTTON_THUMB_L) != 0;
+    case MAP_BTN_R3:     return (s.buttons & BUTTON_THUMB_R) != 0;
+    case MAP_BTN_HOME:   return (s.misc & MISC_BUTTON_SYSTEM) != 0;
+    case MAP_BTN_VIEW:   return (s.misc & MISC_BUTTON_SELECT) != 0;
+    case MAP_BTN_MENU:   return (s.misc & MISC_BUTTON_START) != 0;
+    case MAP_BTN_SHARE:  return (s.misc & MISC_BUTTON_CAPTURE) != 0;
+    case MAP_BTN_DUP:    return (s.dpad & DPAD_UP) != 0;
+    case MAP_BTN_DDOWN:  return (s.dpad & DPAD_DOWN) != 0;
+    case MAP_BTN_DLEFT:  return (s.dpad & DPAD_LEFT) != 0;
+    case MAP_BTN_DRIGHT: return (s.dpad & DPAD_RIGHT) != 0;
+    default:             return false;
+  }
+}
+
+static bool buttonPressed(uint8_t id, const PadState& now, const PadState& before) {
+  return buttonDown(id, now) && !buttonDown(id, before);
+}
+
+static float forwardInput(const PadState& s) { return fmaxf(0.0f, mappedAxis(g_map.fwd, g_map.fwdInv, s)); }
+static float reverseInput(const PadState& s) { return fmaxf(0.0f, mappedAxis(g_map.rev, g_map.revInv, s)); }
+
+static bool driveReleased() {
+  return g_padValid && forwardInput(g_pad) == 0.0f && reverseInput(g_pad) == 0.0f;
+}
+
+static void printMapHuman() {
+  Serial.printf("[map] forward=%s%s reverse=%s%s steer=%s%s | arm=%s stop=%s speed=%s/%s | deadzone stick %u %% trigger %u %%%s\n",
+                AXIS_NAMES[g_map.fwd], g_map.fwdInv ? "(inv)" : "", AXIS_NAMES[g_map.rev], g_map.revInv ? "(inv)" : "",
+                AXIS_NAMES[g_map.steer], g_map.steerInv ? "(inv)" : "", BUTTON_NAMES[g_map.armBtn],
+                BUTTON_NAMES[g_map.stopBtn], BUTTON_NAMES[g_map.speedUpBtn], BUTTON_NAMES[g_map.speedDownBtn],
+                (unsigned)g_map.dzStickPct, (unsigned)g_map.dzTrigPct, g_mapDirty ? "  (not saved)" : "");
+}
+
+static void loadMap() {
+  setDefaultMap(g_map);
+  CarMap stored;
+  bool ok = false;
+  if (g_prefs.begin("carmap", false)) {
+    if (g_prefs.getBytesLength("map") == sizeof(CarMap) &&
+        g_prefs.getBytes("map", &stored, sizeof(CarMap)) == sizeof(CarMap) && mapLooksValid(stored)) {
+      g_map = stored;
+      ok = true;
+    }
+    g_prefs.end();
+  }
+  g_mapDirty = false;
+  Serial.println(ok ? "[map] Loaded from flash." : "[map] No saved mapping - using defaults.");
+}
+
+static bool saveMap() {
+  if (!g_prefs.begin("carmap", false)) return false;
+  const size_t n = g_prefs.putBytes("map", &g_map, sizeof(CarMap));
+  g_prefs.end();
+  if (n == sizeof(CarMap)) g_mapDirty = false;
+  return n == sizeof(CarMap);
+}
+
+// ---------------------------------------------------------------- car logic
+// Mapped forward/reverse (proportional) and steering -> left/right wheel targets.
 static void computeTargets(const PadState& s) {
-  const float drive = withDeadzone(s.rt, TRIGGER_DEADZONE, 1023) - withDeadzone(s.lt, TRIGGER_DEADZONE, 1023);
-  const float steer = withDeadzone(s.lx, STEER_DEADZONE, 512) * TURN_GAIN;
-  float l = drive + steer;  // stick right -> left wheel faster -> car turns right
+  const float drive = forwardInput(s) - reverseInput(s);
+  const float steer = mappedAxis(g_map.steer, g_map.steerInv, s) * TURN_GAIN;
+  float l = drive + steer;  // steer right -> left wheel faster -> car turns right
   float r = drive - steer;
   const float biggest = fmaxf(fabsf(l), fabsf(r));
   if (biggest > 1.0f) {     // keep the turn ratio when both are saturated
@@ -606,7 +792,7 @@ static void disarm(const char* why) {
   g_failsafe = false;
   g_needNeutral = false;
   digitalWrite(PIN_LED, LOW);
-  if (wasArmed) Serial.printf("[car] STOPPED and disarmed (%s). Press Menu to arm again.\n", why);
+  if (wasArmed) Serial.printf("[car] STOPPED and disarmed (%s). Press %s to arm again.\n", why, BUTTON_NAMES[g_map.armBtn]);
 }
 
 static void arm() {
@@ -618,8 +804,8 @@ static void arm() {
     Serial.println("[car] Already armed.");
     return;
   }
-  if (g_padValid && (g_pad.rt > TRIGGER_DEADZONE || g_pad.lt > TRIGGER_DEADZONE)) {
-    Serial.println("[car] Release both triggers, then press Menu again.");
+  if (g_padValid && !driveReleased()) {
+    Serial.printf("[car] Release %s and %s first, then arm again.\n", AXIS_NAMES[g_map.fwd], AXIS_NAMES[g_map.rev]);
     return;
   }
   g_armed = true;
@@ -627,7 +813,8 @@ static void arm() {
   g_needNeutral = false;
   g_lastDataMs = millis();
   digitalWrite(PIN_LED, HIGH);
-  Serial.printf("[car] ARMED. RT forward, LT reverse, left stick steers, B stops. Limit %d %%.\n", g_maxSpeedPct);
+  Serial.printf("[car] ARMED. %s forward, %s reverse, %s steers, %s stops. Limit %d %%.\n", AXIS_NAMES[g_map.fwd],
+                AXIS_NAMES[g_map.rev], AXIS_NAMES[g_map.steer], BUTTON_NAMES[g_map.stopBtn], g_maxSpeedPct);
 }
 
 static void setMaxSpeed(int pct) {
@@ -639,13 +826,10 @@ static void setMaxSpeed(int pct) {
 }
 
 static void handlePadButtons(const PadState& now, const PadState& before) {
-  const uint16_t btnDown  = now.buttons & ~before.buttons;
-  const uint16_t miscDown = now.misc & ~before.misc;
-  const uint8_t  dpadDown = now.dpad & ~before.dpad;
-  if (btnDown & BUTTON_B)           disarm("B pressed");
-  if (miscDown & MISC_BUTTON_START) arm();
-  if (dpadDown & DPAD_UP)           setMaxSpeed(g_maxSpeedPct + 10);
-  if (dpadDown & DPAD_DOWN)         setMaxSpeed(g_maxSpeedPct - 10);
+  if (buttonPressed(g_map.stopBtn, now, before))      disarm("stop button");
+  else if (buttonPressed(g_map.armBtn, now, before))  arm();
+  if (buttonPressed(g_map.speedUpBtn, now, before))   setMaxSpeed(g_maxSpeedPct + 10);
+  if (buttonPressed(g_map.speedDownBtn, now, before)) setMaxSpeed(g_maxSpeedPct - 10);
 }
 
 static const char* dirText(int8_t dir) {
@@ -655,10 +839,6 @@ static const char* dirText(int8_t dir) {
     case 2:  return "BRK";
     default: return "---";
   }
-}
-
-static bool triggersReleased() {
-  return g_padValid && g_pad.rt <= TRIGGER_DEADZONE && g_pad.lt <= TRIGGER_DEADZONE;
 }
 
 // Runs every 10 ms: safety checks, ramping, motor output, status line.
@@ -694,14 +874,14 @@ static void updateCar() {
     g_failsafe = true;
     g_needNeutral = true;
     brakeStop();
-    Serial.println("[car] FAILSAFE: no pad data - braking. Release both triggers to drive again.");
+    Serial.println("[car] FAILSAFE: no pad data - braking. Release forward/reverse to drive again.");
   } else if (!fs && g_failsafe) {
     g_failsafe = false;
-    Serial.println("[car] Pad data back. Release both triggers to drive again.");
+    Serial.println("[car] Pad data back. Release forward/reverse to drive again.");
   }
-  if (g_armed && g_needNeutral && !g_failsafe && triggersReleased()) {
+  if (g_armed && g_needNeutral && !g_failsafe && driveReleased()) {
     g_needNeutral = false;
-    Serial.println("[car] Triggers released - driving enabled again.");
+    Serial.println("[car] Forward/reverse released - driving enabled again.");
   }
 
   // ---- motor output: brake window, then ramp toward the target
@@ -726,7 +906,7 @@ static void updateCar() {
   const bool changed = g_left.dir != g_printedDirL || g_right.dir != g_printedDirR ||
                        abs((int)g_left.duty - (int)g_printedDutyL) > 3 ||
                        abs((int)g_right.duty - (int)g_printedDutyR) > 3;
-  if (changed && now - g_lastCarPrintMs >= 200) {
+  if (changed && !g_hostStream && now - g_lastCarPrintMs >= 200) {  // the app gets @CAR instead
     g_lastCarPrintMs = now;
     g_printedDutyL = g_left.duty;
     g_printedDutyR = g_right.duty;
@@ -890,7 +1070,9 @@ static void onConnectedController(ControllerPtr ctl) {
   Serial.printf("Connected: %s [%s]\n", ctl->getModelName().c_str(), a);
   Serial.printf("  link: %s\n", link);
   if (ctl->battery() > 0) Serial.printf("  battery: %d%%\n", ctl->battery() * 100 / 255);
-  Serial.println("[car] Pad ready. Press Menu to arm, then RT to drive (wheels off the ground for the first try).");
+  Serial.printf("[car] Pad ready. Press %s to arm, then %s to drive (wheels off the ground for the first try).\n",
+                BUTTON_NAMES[g_map.armBtn], AXIS_NAMES[g_map.fwd]);
+  if (g_hostStream) hostPrintConn();
 }
 
 static void onDisconnectedController(ControllerPtr ctl) {
@@ -898,6 +1080,7 @@ static void onDisconnectedController(ControllerPtr ctl) {
   disarm("controller disconnected");
   g_ctl = nullptr;
   g_padValid = false;
+  if (g_hostStream) hostPrintConn();
   Serial.println("\nController disconnected.");
   Serial.println("It is paired now, so pressing Home in BT mode should bring it back. Or type s to scan.");
 }
@@ -949,6 +1132,177 @@ static void printPad(const PadState& s) {
                 s.lx, s.ly, s.rx, s.ry, s.lt, s.rt, dpadText(s.dpad), btn[0] ? btn : "-");
 }
 
+// --------------------------------------------------- PC app protocol (@ lines)
+// Lines from the ESP32 that start with '@' are for the app; everything else is
+// for humans. The app sends '@' commands; humans can keep typing s, 1, a, ...
+//   @hello            -> @HELLO <sketch> <protocol>, @CONN ..., @MAP ...; starts the stream
+//   @stream 0|1       pad/car stream (@PAD every 40 ms, @CAR every 100 ms)
+//   @raw 0|1          raw HID reports as decimal bytes (@RAW len b0 b1 ...)
+//   @map?             -> @MAP key=value ...
+//   @set <key> <val>  steer|fwd|rev = LX..RT|NONE, steer_inv|fwd_inv|rev_inv = 0|1,
+//                     arm|stop|spd_up|spd_down = A..DRIGHT|NONE, dz_stick|dz_trig = 0..50,
+//                     cal_<axis> = min,center,max      -> @OK set <key> | @ERR set <key> <why>
+//   @save / @load / @defaults   flash save, reload, factory mapping (load/defaults reply @MAP)
+//   @arm / @stop / @limit <pct> / @state
+static int findName(const char* const* names, int count, const char* s) {
+  for (int i = 0; i < count; i++) {
+    if (strcasecmp(names[i], s) == 0) return i;
+  }
+  return -1;
+}
+
+static void hostPrintConn() {
+  if (g_ctl && g_ctl->isConnected()) Serial.printf("@CONN 1 %s\n", g_ctl->getModelName().c_str());
+  else                               Serial.println("@CONN 0");
+}
+
+static void hostPrintMap() {
+  Serial.printf("@MAP steer=%s fwd=%s rev=%s steer_inv=%u fwd_inv=%u rev_inv=%u arm=%s stop=%s spd_up=%s spd_down=%s"
+                " dz_stick=%u dz_trig=%u",
+                AXIS_NAMES[g_map.steer], AXIS_NAMES[g_map.fwd], AXIS_NAMES[g_map.rev], (unsigned)g_map.steerInv,
+                (unsigned)g_map.fwdInv, (unsigned)g_map.revInv, BUTTON_NAMES[g_map.armBtn], BUTTON_NAMES[g_map.stopBtn],
+                BUTTON_NAMES[g_map.speedUpBtn], BUTTON_NAMES[g_map.speedDownBtn], (unsigned)g_map.dzStickPct,
+                (unsigned)g_map.dzTrigPct);
+  for (int i = MAP_AX_LX; i < MAP_AX_COUNT; i++) {
+    Serial.printf(" cal_%s=%d,%d,%d", AXIS_NAMES[i], g_map.cal[i].min, g_map.cal[i].center, g_map.cal[i].max);
+  }
+  Serial.printf(" saved=%u\n", g_mapDirty ? 0u : 1u);
+}
+
+// Validates on a copy; only a fully valid mapping replaces the live one.
+static const char* hostSet(const char* key, const char* val) {
+  CarMap m = g_map;
+  int idx;
+  if (!strcasecmp(key, "steer") || !strcasecmp(key, "fwd") || !strcasecmp(key, "rev")) {
+    idx = findName(AXIS_NAMES, MAP_AX_COUNT, val);
+    if (idx < 0) return "unknown_axis";
+    if (!strcasecmp(key, "steer")) m.steer = (uint8_t)idx;
+    else if (!strcasecmp(key, "fwd")) m.fwd = (uint8_t)idx;
+    else m.rev = (uint8_t)idx;
+  } else if (!strcasecmp(key, "steer_inv")) {
+    m.steerInv = atoi(val) ? 1 : 0;
+  } else if (!strcasecmp(key, "fwd_inv")) {
+    m.fwdInv = atoi(val) ? 1 : 0;
+  } else if (!strcasecmp(key, "rev_inv")) {
+    m.revInv = atoi(val) ? 1 : 0;
+  } else if (!strcasecmp(key, "arm") || !strcasecmp(key, "stop") || !strcasecmp(key, "spd_up") ||
+             !strcasecmp(key, "spd_down")) {
+    idx = findName(BUTTON_NAMES, MAP_BTN_COUNT, val);
+    if (idx < 0) return "unknown_button";
+    if (!strcasecmp(key, "arm")) m.armBtn = (uint8_t)idx;
+    else if (!strcasecmp(key, "stop")) m.stopBtn = (uint8_t)idx;
+    else if (!strcasecmp(key, "spd_up")) m.speedUpBtn = (uint8_t)idx;
+    else m.speedDownBtn = (uint8_t)idx;
+  } else if (!strcasecmp(key, "dz_stick") || !strcasecmp(key, "dz_trig")) {
+    const int v = atoi(val);
+    if (v < 0 || v > 50) return "deadzone_0_to_50";
+    if (!strcasecmp(key, "dz_stick")) m.dzStickPct = (uint8_t)v;
+    else m.dzTrigPct = (uint8_t)v;
+  } else if (!strncasecmp(key, "cal_", 4)) {
+    idx = findName(AXIS_NAMES, MAP_AX_COUNT, key + 4);
+    if (idx <= 0) return "unknown_axis";
+    int lo, mid, hi;
+    if (sscanf(val, "%d,%d,%d", &lo, &mid, &hi) != 3) return "use_min,center,max";
+    if (lo < -32768 || hi > 32767) return "out_of_range";
+    if (isTriggerAxis(idx) ? (hi - lo < 100) : (mid - lo < 50 || hi - mid < 50)) return "range_too_small";
+    m.cal[idx].min = (int16_t)lo;
+    m.cal[idx].center = (int16_t)mid;
+    m.cal[idx].max = (int16_t)hi;
+  } else {
+    return "unknown_key";
+  }
+  if (m.stopBtn == MAP_BTN_NONE) return "stop_button_required";
+  if (m.armBtn != MAP_BTN_NONE && m.armBtn == m.stopBtn) return "arm_and_stop_must_differ";
+  if (!mapLooksValid(m)) return "invalid_mapping";
+  if (memcmp(&m, &g_map, sizeof(CarMap)) != 0) {
+    if (g_armed) disarm("mapping changed");
+    g_map = m;
+    g_mapDirty = true;
+    if (g_padValid) computeTargets(g_pad);
+  }
+  return nullptr;
+}
+
+static void handleHostCommand(char* cmd) {
+  char* arg = strchr(cmd, ' ');
+  if (arg) {
+    *arg++ = '\0';
+    while (*arg == ' ') arg++;
+  }
+  const char* a = arg ? arg : "";
+  if (!strcasecmp(cmd, "hello")) {
+    g_hostStream = true;
+    Serial.printf("@HELLO BT_Car_Drive_BP32 %d\n", HOST_PROTOCOL_VERSION);
+    hostPrintConn();
+    hostPrintMap();
+  } else if (!strcasecmp(cmd, "stream")) {
+    g_hostStream = atoi(a) != 0;
+    Serial.printf("@OK stream %d\n", g_hostStream ? 1 : 0);
+  } else if (!strcasecmp(cmd, "raw")) {
+    g_hostRaw = atoi(a) != 0;
+    Serial.printf("@OK raw %d\n", g_hostRaw ? 1 : 0);
+  } else if (!strcasecmp(cmd, "map?") || !strcasecmp(cmd, "state")) {
+    if (!strcasecmp(cmd, "state")) hostPrintConn();
+    hostPrintMap();
+  } else if (!strcasecmp(cmd, "set")) {
+    char key[24] = "";
+    char val[40] = "";
+    if (sscanf(a, "%23s %39s", key, val) != 2) {
+      Serial.println("@ERR set ? usage_set_key_value");
+      return;
+    }
+    const char* err = hostSet(key, val);
+    if (err) Serial.printf("@ERR set %s %s\n", key, err);
+    else     Serial.printf("@OK set %s\n", key);
+  } else if (!strcasecmp(cmd, "save")) {
+    if (saveMap()) Serial.println("@OK save");
+    else           Serial.println("@ERR save flash_write_failed");
+  } else if (!strcasecmp(cmd, "load")) {
+    if (g_armed) disarm("mapping reloaded");
+    loadMap();
+    if (g_padValid) computeTargets(g_pad);
+    hostPrintMap();
+  } else if (!strcasecmp(cmd, "defaults")) {
+    if (g_armed) disarm("mapping reset");
+    setDefaultMap(g_map);
+    g_mapDirty = true;
+    if (g_padValid) computeTargets(g_pad);
+    hostPrintMap();
+  } else if (!strcasecmp(cmd, "arm")) {
+    arm();
+    Serial.printf("@OK arm %d\n", g_armed ? 1 : 0);
+  } else if (!strcasecmp(cmd, "stop")) {
+    disarm("stop from the app");
+    Serial.println("@OK stop");
+  } else if (!strcasecmp(cmd, "limit")) {
+    setMaxSpeed(atoi(a));
+    Serial.printf("@OK limit %d\n", g_maxSpeedPct);
+  } else {
+    Serial.printf("@ERR %s unknown_command\n", cmd);
+  }
+}
+
+// @PAD seq lx ly rx ry lt rt dpad buttons misc       (raw Bluepad32 values)
+// @CAR armed failsafe needRelease dirL dutyL dirR dutyR limit padConnected msSinceData
+static void hostStreamTick() {
+  if (!g_hostStream) return;
+  const uint32_t now = millis();
+  if (now - g_hostPadMs >= 40) {
+    g_hostPadMs = now;
+    if (g_padValid) {
+      const PadState& s = g_pad;
+      Serial.printf("@PAD %u %d %d %d %d %d %d %u %u %u\n", (unsigned)g_dataCount, s.lx, s.ly, s.rx, s.ry, s.lt, s.rt,
+                    (unsigned)s.dpad, (unsigned)s.buttons, (unsigned)s.misc);
+    }
+  }
+  if (now - g_hostCarMs >= 100) {
+    g_hostCarMs = now;
+    Serial.printf("@CAR %d %d %d %d %u %d %u %d %d %u\n", g_armed ? 1 : 0, g_failsafe ? 1 : 0, g_needNeutral ? 1 : 0,
+                  (int)g_left.dir, (unsigned)g_left.duty, (int)g_right.dir, (unsigned)g_right.duty, g_maxSpeedPct,
+                  (g_ctl && g_ctl->isConnected()) ? 1 : 0, (unsigned)(now - g_lastDataMs));
+  }
+}
+
 // ------------------------------------------------------------- serial input
 static void printStatus() {
   if (g_ctl && g_ctl->isConnected()) {
@@ -966,6 +1320,7 @@ static void printStatus() {
                 g_armed ? "ARMED" : "disarmed", g_failsafe ? " (FAILSAFE)" : "",
                 g_needNeutral ? " (release triggers)" : "", g_maxSpeedPct,
                 dirText(g_left.dir), (unsigned)g_left.duty, dirText(g_right.dir), (unsigned)g_right.duty);
+  printMapHuman();
   Serial.printf("Safety: pad updates %u/s, last data %u ms ago, failsafe %u ms, link-loss timeout %s\n",
                 (unsigned)g_dataRate, (unsigned)(millis() - g_lastDataMs), (unsigned)FAILSAFE_MS,
                 g_lstoApplied ? "2 s (set)" : "default (not set yet)");
@@ -978,6 +1333,10 @@ static void printStatus() {
 static void handleCommand(char* line) {
   while (*line == ' ') line++;
   if (*line == '\0') return;
+  if (line[0] == '@') {  // machine command from the PC app
+    handleHostCommand(line + 1);
+    return;
+  }
 
   if (isdigit((unsigned char)line[0])) {
     const int n = atoi(line);
@@ -1061,7 +1420,7 @@ static void handleCommand(char* line) {
 }
 
 static void readSerial() {
-  static char     buf[32];
+  static char     buf[96];
   static uint8_t  len        = 0;
   static uint32_t lastCharMs = 0;
 
@@ -1101,6 +1460,8 @@ void setup() {
   BP32.setup(&onConnectedController, &onDisconnectedController);
   BP32.enableVirtualDevice(false);  // no extra "mouse" device for touchpad pads
 
+  loadMap();
+
   g_lstoReg.callback = &applyLinkLossTimeout;
   g_lstoReg.context = nullptr;
   btstack_run_loop_execute_on_main_thread(&g_lstoReg);
@@ -1138,6 +1499,7 @@ void loop() {
     g_pendingFresh = true;
   }
   updateCar();
+  hostStreamTick();
   if (g_lstoApplied && !g_lstoAnnounced) {
     g_lstoAnnounced = true;
     Serial.println("[safety] Bluetooth link-loss timeout set to 2 s (BTstack default is 20 s).");
