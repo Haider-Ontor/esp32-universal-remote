@@ -26,8 +26,13 @@
     d         disconnect
     i         status
     f         forget all saved pairings
+    r         show/hide raw HID reports (bytes exactly as the pad sends them)
     v         show/hide Bluepad32's own debug log
     h         help
+
+  Diagnostics (v2.1): lines starting with [diag] show each connection stage
+  (link up -> ready -> raw reports -> decoded data). The Bluepad32 debug log
+  switches on by itself while connecting and off 8 s after the pad is ready.
 */
 
 #include <Bluepad32.h>
@@ -78,6 +83,41 @@ static PadState g_pending, g_last;
 static bool     g_pendingFresh = false;
 static bool     g_lastValid    = false;
 static uint32_t g_lastPrintMs  = 0;
+
+// ------------------------------------------- diagnostics (filled on the BT task)
+struct ReadyInfo {
+  char     name[32];
+  uint16_t vid, pid;
+  int      type;      // Bluepad32 controller-type number
+  uint16_t descLen;   // HID report descriptor size, 0 = none received
+  int      protocol;  // 1 = Classic (BR/EDR), 2 = BLE
+  int      result;    // 0 = accepted by the Arduino layer
+};
+static ReadyInfo         g_readyInfo;
+static volatile bool     g_linkUp     = false;
+static volatile bool     g_evLinkUp   = false;
+static volatile bool     g_evLinkDown = false;
+static volatile bool     g_evReady    = false;
+static volatile uint32_t g_rawCount   = 0;  // raw HID reports received from the pad
+static volatile uint32_t g_dataCount  = 0;  // decoded updates handed to the sketch
+static volatile int      g_dataClass  = 0;  // 1 gamepad, 2 mouse, 3 keyboard
+static uint8_t           g_raw[64];
+static volatile uint8_t  g_rawLen     = 0;
+static volatile bool     g_rawFresh   = false;
+static bool              g_rawMode    = true;  // print raw reports (r toggles)
+static uint8_t           g_rawLast[64];
+static uint8_t           g_rawLastLen = 0;
+static uint32_t          g_rawLastPrintMs = 0;
+static uint32_t          g_linkUpMs       = 0;
+static uint32_t          g_lastDiagMs     = 0;
+static uint32_t          g_verboseOffAtMs = 0;
+
+// Bluepad32's own callbacks, saved so our wrappers can pass every call on
+static void (*g_origOnConnected)(uni_hid_device_t* d)                   = nullptr;
+static void (*g_origOnDisconnected)(uni_hid_device_t* d)                = nullptr;
+static uni_error_t (*g_origOnReady)(uni_hid_device_t* d)                = nullptr;
+static void (*g_origOnData)(uni_hid_device_t* d, uni_controller_t* ctl) = nullptr;
+static report_parse_input_report_fn_t g_origParseRaw                   = nullptr;
 
 // NOTE: keep every type (struct) above the first function in this file.
 // The Arduino IDE auto-inserts function prototypes just before the first
@@ -148,6 +188,152 @@ static uni_error_t onDeviceDiscovered(bd_addr_t addr, const char* name, uint16_t
   return connectNow ? UNI_ERROR_SUCCESS : UNI_ERROR_IGNORE_DEVICE;
 }
 
+// ------------------------------------------------ diagnostic wrappers (BT task)
+// Each wrapper records what happened, then calls Bluepad32's original handler,
+// so normal behaviour is unchanged. All printing happens later, in loop().
+static void diagRawReport(struct uni_hid_device_s* d, const uint8_t* report, uint16_t len) {
+  const uint16_t n = len > sizeof(g_raw) ? sizeof(g_raw) : len;
+  portENTER_CRITICAL(&g_mux);
+  memcpy(g_raw, report, n);
+  g_rawLen   = (uint8_t)n;
+  g_rawFresh = true;
+  portEXIT_CRITICAL(&g_mux);
+  g_rawCount = g_rawCount + 1;
+  if (g_origParseRaw) g_origParseRaw(d, report, len);
+}
+
+static void diagOnConnected(uni_hid_device_t* d) {
+  g_rawCount = 0;
+  g_dataCount = 0;
+  g_dataClass = 0;
+  g_linkUp = true;
+  g_evLinkUp = true;
+  if (g_origOnConnected) g_origOnConnected(d);
+}
+
+static void diagOnDisconnected(uni_hid_device_t* d) {
+  g_linkUp = false;
+  g_evLinkDown = true;
+  if (g_origOnDisconnected) g_origOnDisconnected(d);
+}
+
+static uni_error_t diagOnReady(uni_hid_device_t* d) {
+  const uni_error_t r = g_origOnReady ? g_origOnReady(d) : UNI_ERROR_SUCCESS;
+  portENTER_CRITICAL(&g_mux);
+  strncpy(g_readyInfo.name, d->name, sizeof(g_readyInfo.name) - 1);
+  g_readyInfo.name[sizeof(g_readyInfo.name) - 1] = '\0';
+  g_readyInfo.vid      = d->vendor_id;
+  g_readyInfo.pid      = d->product_id;
+  g_readyInfo.type     = (int)d->controller_type;
+  g_readyInfo.descLen  = d->hid_descriptor_len;
+  g_readyInfo.protocol = (int)d->conn.protocol;
+  g_readyInfo.result   = (int)r;
+  portEXIT_CRITICAL(&g_mux);
+  // Tap the raw-report path. Bluepad32 calls parse_input_report (if set) and
+  // then its descriptor-based decoder, so adding ours does not stop decoding.
+  if (r == UNI_ERROR_SUCCESS && d->report_parser.parse_input_report != diagRawReport) {
+    g_origParseRaw = d->report_parser.parse_input_report;
+    d->report_parser.parse_input_report = diagRawReport;
+  }
+  g_evReady = true;
+  return r;
+}
+
+static void diagOnData(uni_hid_device_t* d, uni_controller_t* ctl) {
+  g_dataCount = g_dataCount + 1;
+  g_dataClass = (int)ctl->klass;
+  if (g_origOnData) g_origOnData(d, ctl);
+}
+
+static void installHooks() {
+  struct uni_platform* plat = get_arduino_platform();
+  plat->on_device_discovered = onDeviceDiscovered;  // serial selection
+  g_origOnConnected    = plat->on_device_connected;
+  g_origOnDisconnected = plat->on_device_disconnected;
+  g_origOnReady        = plat->on_device_ready;
+  g_origOnData         = plat->on_controller_data;
+  plat->on_device_connected    = diagOnConnected;
+  plat->on_device_disconnected = diagOnDisconnected;
+  plat->on_device_ready        = diagOnReady;
+  plat->on_controller_data     = diagOnData;
+}
+
+static const char* className(int k) {
+  switch (k) {
+    case 1:  return "gamepad";
+    case 2:  return "mouse";
+    case 3:  return "keyboard";
+    case 4:  return "balance board";
+    default: return "none yet";
+  }
+}
+
+static void printDiagnostics() {  // called from loop()
+  const uint32_t now = millis();
+
+  if (g_evLinkUp) {
+    g_evLinkUp = false;
+    g_linkUpMs = now;
+    g_lastDiagMs = now;
+    Serial.println("\n[diag] 1/4 Bluetooth link up. Waiting for Bluepad32 to finish setting up the pad ...");
+  }
+  if (g_evReady) {
+    g_evReady = false;
+    ReadyInfo info;
+    portENTER_CRITICAL(&g_mux);
+    info = g_readyInfo;
+    portEXIT_CRITICAL(&g_mux);
+    Serial.printf("[diag] 2/4 Ready after %u ms: name \"%s\", VID 0x%04X, PID 0x%04X, type #%d, link %s\n",
+                  (unsigned)(now - g_linkUpMs), info.name, info.vid, info.pid, info.type,
+                  info.protocol == 2 ? "BLE" : info.protocol == 1 ? "Classic" : "?");
+    Serial.printf("[diag]     HID descriptor: %u bytes%s, Arduino layer: %s\n", info.descLen,
+                  info.descLen == 0 ? " (NONE - decoder has nothing to work with)" : "",
+                  info.result == 0 ? "accepted" : "REJECTED");
+    g_verboseOffAtMs = now + 8000;
+  }
+  if (g_evLinkDown) {
+    g_evLinkDown = false;
+    Serial.printf("[diag] Link down. Raw reports seen: %u, decoded updates: %u\n",
+                  (unsigned)g_rawCount, (unsigned)g_dataCount);
+  }
+
+  // Every 3 s while linked: counters, so "nothing happens" becomes measurable.
+  if (g_linkUp && now - g_lastDiagMs >= 3000) {
+    g_lastDiagMs = now;
+    Serial.printf("[diag] raw reports: %u   decoded updates: %u   class: %s%s\n",
+                  (unsigned)g_rawCount, (unsigned)g_dataCount, className(g_dataClass),
+                  g_rawCount == 0 ? "   <- pad is not sending input yet" : "");
+  }
+
+  // Raw report bytes, on change, at most 10 per second.
+  if (g_rawMode && g_rawFresh && now - g_rawLastPrintMs >= 100) {
+    uint8_t buf[64];
+    uint8_t len;
+    portENTER_CRITICAL(&g_mux);
+    len = g_rawLen;
+    memcpy(buf, g_raw, len);
+    g_rawFresh = false;
+    portEXIT_CRITICAL(&g_mux);
+    if (len != g_rawLastLen || memcmp(buf, g_rawLast, len) != 0) {
+      Serial.printf("RAW %2u B:", (unsigned)len);
+      for (uint8_t k = 0; k < len; k++) Serial.printf(" %02X", buf[k]);
+      Serial.println();
+      memcpy(g_rawLast, buf, len);
+      g_rawLastLen = len;
+      g_rawLastPrintMs = now;
+    }
+  }
+
+  // Debug log was switched on for the connection; switch it off again.
+  if (g_verboseOffAtMs && (int32_t)(now - g_verboseOffAtMs) >= 0) {
+    g_verboseOffAtMs = 0;
+    if (g_verbose) {
+      g_verbose = false;
+      Serial.println("[diag] Bluepad32 debug log off again (v turns it back on).");
+    }
+  }
+}
+
 // --------------------------------------------------------------------- help
 static void printHelp() {
   Serial.println();
@@ -159,6 +345,7 @@ static void printHelp() {
   Serial.println("  d        disconnect");
   Serial.println("  i        status");
   Serial.println("  f        forget all saved pairings");
+  Serial.println("  r        show/hide raw HID reports");
   Serial.println("  v        show/hide Bluepad32 debug log");
   Serial.println("  h        this help");
 }
@@ -268,8 +455,11 @@ static void selectDevice(int n) {
   g_lastReminderMs = millis();
 
   BP32.enableNewBluetoothConnections(true);
+  g_verbose = true;  // show Bluepad32's own messages while it connects
+  g_verboseOffAtMs = 0;
   Serial.printf("\nSelected %s [%s].\n", g_targetName, a);
   Serial.println("Connecting the next time it is heard (usually within 15 s). Keep it in pairing mode. x cancels.");
+  Serial.println("(Bluepad32 debug log is ON while connecting - please copy everything from here on.)");
 }
 
 // ------------------------------------------------- Bluepad32 callbacks
@@ -298,11 +488,7 @@ static void onConnectedController(ControllerPtr ctl) {
   Serial.printf("Connected: %s [%s]\n", ctl->getModelName().c_str(), a);
   Serial.printf("  VID 0x%04X  PID 0x%04X  link: %s\n", p.vendor_id, p.product_id, link);
   if (ctl->battery() > 0) Serial.printf("  battery: %d%%\n", ctl->battery() * 100 / 255);
-  if (!ctl->isGamepad()) {
-    Serial.println("  This is not a gamepad (keyboard/mouse); this sketch only prints gamepads.");
-  } else {
-    Serial.println("Move a stick or press a button.");
-  }
+  Serial.println("[diag] 3/4 Handed to the sketch. Move a stick or press a button.");
 }
 
 static void onDisconnectedController(ControllerPtr ctl) {
@@ -372,7 +558,10 @@ static void printStatus() {
     Serial.println("Not connected.");
   }
   if (g_haveTarget) Serial.printf("Waiting to connect to %s.\n", g_targetName);
-  Serial.printf("Bluepad32 debug log: %s\n", g_verbose ? "on" : "off");
+  Serial.printf("Link: %s, raw reports: %u, decoded updates: %u, class: %s\n", g_linkUp ? "up" : "down",
+                (unsigned)g_rawCount, (unsigned)g_dataCount, className(g_dataClass));
+  Serial.printf("Raw report printing: %s, Bluepad32 debug log: %s\n", g_rawMode ? "on" : "off",
+                g_verbose ? "on" : "off");
 }
 
 static void handleCommand(char* line) {
@@ -419,8 +608,14 @@ static void handleCommand(char* line) {
       BP32.forgetBluetoothKeys();
       Serial.println("Saved pairings deleted. Put the pad in pairing mode before connecting again.");
       break;
+    case 'r':
+      g_rawMode = !g_rawMode;
+      g_rawLastLen = 0;  // reprint the current report
+      Serial.printf("Raw report printing %s.\n", g_rawMode ? "ON" : "off");
+      break;
     case 'v':
       g_verbose = !g_verbose;
+      g_verboseOffAtMs = 0;
       Serial.printf("Bluepad32 debug log %s.\n", g_verbose ? "ON" : "off");
       break;
     case 'h':
@@ -457,8 +652,9 @@ static void readSerial() {
 
 // ------------------------------------------------------------- setup / loop
 void setup() {
-  // Install the selection hook first, before Bluepad32 connects to anything.
-  get_arduino_platform()->on_device_discovered = onDeviceDiscovered;
+  // Install the selection hook and diagnostic wrappers before Bluepad32
+  // connects to anything.
+  installHooks();
 
   Serial.begin(115200);
   delay(300);
@@ -485,8 +681,10 @@ void loop() {
     Serial.printf("Still waiting for %s ... is its LED flashing fast? (x to cancel)\n", g_targetName);
   }
 
+  printDiagnostics();
+
   BP32.update();
-  if (g_ctl && g_ctl->isConnected() && g_ctl->isGamepad() && g_ctl->hasData()) {
+  if (g_ctl && g_ctl->isConnected() && g_ctl->hasData()) {
     g_pending = readPad(g_ctl);
     g_pendingFresh = true;
   }
