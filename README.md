@@ -66,7 +66,10 @@ tools/
     ├── test_controller_mapper.py
     ├── requirements.txt
     ├── Start Controller Mapper.bat
-    └── Start Demo (no hardware).bat
+    ├── Start Demo (no hardware).bat
+    ├── Create Desktop Shortcut.bat  ← one-time: Desktop + Start menu shortcut
+    ├── make_shortcut.ps1
+    └── controller_mapper.ico
 ```
 
 Both `BT_…_BP32` sketches use the **Bluepad32 board**. `BLE_Scan_NimBLE` needs the **plain esp32 board**. They are not interchangeable; see [Troubleshooting](#troubleshooting).
@@ -274,7 +277,10 @@ Extra Serial commands in the car sketch (on top of the step-1 ones):
 1. Install [Python 3.8+](https://www.python.org/downloads/) (tick *Add to PATH*), then `pip install pyserial`.
 2. Upload `firmware/BT_Car_Drive_BP32` with the **Bluepad32 board**. The app needs this version of the car sketch, which adds the mapping and the `@` serial commands.
 3. **Close the Arduino Serial Monitor.** Only one program can use the COM port.
-4. Double-click **`Start Controller Mapper.bat`**, or run `python controller_mapper.py`.
+4. Start the app in one of these ways:
+   - **Shortcut (recommended):** double-click **`Create Desktop Shortcut.bat`** once. It adds an **ESP32 Controller Mapper** icon to your Desktop and Start menu that opens the app without a console window. If you move the folder, run it again.
+   - Double-click **`Start Controller Mapper.bat`**. This keeps a console window open, which shows errors if the app won't start.
+   - Run `python controller_mapper.py`.
 5. Pick the ESP32's port (e.g. COM11), click **Connect**, and pair the pad as usual if it isn't connected yet.
 
 Opening the port does **not** reset the ESP32 (DTR and RTS are held low). `Start Demo (no hardware).bat` (or `--demo`) starts the simulated car.

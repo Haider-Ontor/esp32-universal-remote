@@ -864,6 +864,13 @@ class App(_TkBase):
         super().__init__()
         self.args = args
         self.title(APP_TITLE)
+        try:  # same icon as the desktop shortcut
+            import os
+            ico = os.path.join(os.path.dirname(os.path.abspath(__file__)), "controller_mapper.ico")
+            if sys.platform == "win32" and os.path.exists(ico):
+                self.iconbitmap(default=ico)
+        except Exception:
+            pass
         self.geometry("1400x960")
         self.minsize(1200, 820)
         if sys.platform == "win32":
@@ -1826,6 +1833,8 @@ def run_selftest(app, show, screenshot):
     checks = []
     log = []
     t_start = time.monotonic()
+    state = {"done": False}
+    app.exit_code = 1  # stays 1 unless every check passes
 
     def check(name, ok, detail=""):
         checks.append((name, bool(ok), detail))
@@ -1837,6 +1846,12 @@ def run_selftest(app, show, screenshot):
         t0 = time.monotonic()
 
         def step():
+            if state["done"]:
+                return
+            if demo() is None:
+                check(label, False, "demo car disconnected - was the window closed?")
+                finish()
+                return
             if pred():
                 then()
             elif time.monotonic() - t0 > timeout:
@@ -1927,6 +1942,9 @@ def run_selftest(app, show, screenshot):
         finish()
 
     def finish():
+        if state["done"]:
+            return
+        state["done"] = True
         ok = all(c[1] for c in checks) and checks
         for name, good, detail in checks:
             print(f"  [{'PASS' if good else 'FAIL'}] {name}" + (f"  ({detail})" if detail and not good else ""))
@@ -1934,11 +1952,15 @@ def run_selftest(app, show, screenshot):
             print("  " + line)
         print(f"SELFTEST {'PASSED' if ok else 'FAILED'} in {time.monotonic() - t_start:.1f} s")
         app.exit_code = 0 if ok else 1
-        app._on_close()
+        try:
+            app._on_close()
+        except tk.TclError:  # window already gone
+            pass
 
     if not show:
         app.withdraw()
     app.after(1200, s1)
+    return state
 
 
 def main(argv=None):
@@ -1962,9 +1984,13 @@ def main(argv=None):
         args.demo_speed = 4.0
     app = App(args)
     app.exit_code = 0
+    test_state = None
     if args.selftest:
-        run_selftest(app, args.show or bool(args.screenshot), args.screenshot)
+        test_state = run_selftest(app, args.show or bool(args.screenshot), args.screenshot)
     app.mainloop()
+    if test_state is not None and not test_state["done"]:
+        print("SELFTEST ABORTED: the window was closed before the test finished")
+        return 1
     return app.exit_code
 
 
