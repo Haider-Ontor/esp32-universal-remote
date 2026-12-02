@@ -1,0 +1,4 @@
+__pycache__/
+*.pyc
+# self-test screenshots written next to the app
+tools/controller_mapper/screenshot*.png

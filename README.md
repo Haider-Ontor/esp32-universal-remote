@@ -2,7 +2,7 @@
 
 One handheld **master remote** built on an ESP32 with physical joysticks. You pick a mode and it acts as the remote for a custom electronics project, a TV or an air conditioner, over **Bluetooth, Wi-Fi, RF or IR**. It can also **scan and read** signals on each of those.
 
-The project is built one step at a time. **Step 1, a Bluetooth gamepad link, is working:** the ESP32 scans for Bluetooth gamepads, you pick one from the Serial Monitor, and it connects and streams the sticks and buttons. **Step 2 uses that link to drive a two-motor car.**
+The project is built one step at a time. **Step 1, a Bluetooth gamepad link, is working:** the ESP32 scans for Bluetooth gamepads, you pick one from the Serial Monitor, and it connects and streams the sticks and buttons. **Step 2 uses that link to drive a two-motor car**, and a **PC app** (Python) shows exactly what the car receives from the pad, isolates each input, and maps and calibrates the controls the car drives with.
 
 ---
 
@@ -15,6 +15,7 @@ The project is built one step at a time. **Step 1, a Bluetooth gamepad link, is 
 - [Serial commands](#serial-commands)
 - [Example session](#example-session)
 - [Driving a car (step 2)](#driving-a-car-step-2)
+- [Controller mapper app (PC)](#controller-mapper-app-pc)
 - [How it works](#how-it-works)
 - [Troubleshooting](#troubleshooting)
 - [Acknowledgements](#acknowledgements)
@@ -27,6 +28,7 @@ The project is built one step at a time. **Step 1, a Bluetooth gamepad link, is 
 |---|---|---|
 | 1 | Bluetooth gamepad link: scan Classic + BLE, pick a device over Serial, connect, read sticks and buttons | ✅ Working with the EasySMX X10 (2 Dec 2026) |
 | 2 | Drive a two-motor car (L298N): RT forward, LT reverse, left stick steers, with layered connection-loss safety | 🧪 Builds; safety logic checked in a host simulation (2 Dec 2026); not yet tested on the car |
+| 2a | Controller mapper app (PC, Python): live view, input isolation, Learn, calibration, mapping saved in the car's flash | 🧪 GUI self-test passes on Windows against the simulated car (2 Dec 2026); not yet tested with the real car |
 | 2b | More remote actions; mode selection | Planned |
 | 3 | IR: send and learn (TV / AC codes) | Planned |
 | 4 | RF (433 MHz): send and scan | Planned |
@@ -56,7 +58,15 @@ firmware/
     └── BLE_Scan_NimBLE.ino
 notes/
 ├── 01-bt-gamepad-link.md      ← step-1 findings, decisions and debugging log
-└── 02-car-drive.md            ← step-2 design: mixing, safety, tuning
+├── 02-car-drive.md            ← step-2 design: mixing, safety, tuning
+└── 03-controller-mapper.md    ← the PC mapper app and the serial protocol
+tools/
+└── controller_mapper/         ← PC app: map, isolate and calibrate the pad for the car
+    ├── controller_mapper.py
+    ├── test_controller_mapper.py
+    ├── requirements.txt
+    ├── Start Controller Mapper.bat
+    └── Start Demo (no hardware).bat
 ```
 
 Both `BT_…_BP32` sketches use the **Bluepad32 board**. `BLE_Scan_NimBLE` needs the **plain esp32 board**. They are not interchangeable; see [Troubleshooting](#troubleshooting).
@@ -153,6 +163,8 @@ L(   0,   0) R(   0,   0) LT 1023 RT    0  D-pad N  | -
 
 ### Controls
 
+These are the defaults. Every function can be moved to another stick, trigger or button with the [controller mapper app](#controller-mapper-app-pc); the mapping is kept in the car's flash.
+
 | Pad | Action |
 |---|---|
 | **RT** | Forward. The harder you press, the faster. |
@@ -206,6 +218,15 @@ The sketch prints the **actual PWM duty** sent to ENA/ENB (0 = off, 255 = full) 
 
 `FWD` forward · `REV` reverse · `BRK` braking · `---` coasting. Type `i` for the full state: armed or failsafe, PWM, pad updates per second, time since the last data, and whether the link timeout was applied.
 
+Extra Serial commands in the car sketch (on top of the step-1 ones):
+
+| Command | Action |
+|---|---|
+| `a` / `k` | Arm (same as Menu) / stop and disarm (same as B) |
+| `m 60` | Set the speed limit to 60 % |
+| `t` | Motor test, wheel by wheel (**wheels off the ground**) |
+| `p` | Show/hide the gamepad values |
+
 ### First run
 
 1. Upload with the Bluepad32 board, open the Serial Monitor, and connect the pad (`s`, then its number). The first time only, do `f` first.
@@ -221,13 +242,76 @@ The sketch prints the **actual PWM duty** sent to ENA/ENB (0 = off, 255 = full) 
 |---|---|---|
 | `MIN_DUTY` | 90 / 255 | the motors hum but don't move at low throttle (raise it) or jump too hard (lower it) |
 | `TURN_GAIN` | 0.7 | steering feels too sharp or too lazy |
-| `STEER_DEADZONE`, `TRIGGER_DEADZONE` | 60 / 512, 30 / 1023 | the car creeps with the stick centred |
+| `DEFAULT_DZ_STICK_PCT`, `DEFAULT_DZ_TRIG_PCT` | 12 %, 3 % | the car creeps with the stick centred. Easier: change the deadzones in the mapper app; they are saved in the car. |
 | `RAMP_MS` | 250 ms | you want snappier or smoother acceleration |
 | `FAILSAFE_MS` | 500 ms | the car stops while you **hold** a trigger steady. Check `i` → *pad updates/s*: if it drops to 0 while holding, raise this value. |
 | `REARM_AFTER_MS` | 3000 ms | you want a longer or shorter gap before the car fully disarms |
 | `BRAKE_MS` | 300 ms | stops are too harsh (lower) or the car rolls on (raise) |
 | `LINK_LOSS_TIMEOUT_MS` | 2000 ms | you see unexpected disconnects in a noisy RF area (raise it a little) |
 | `MOTOR_WATCHDOG_MS` | 300 ms | rarely needs changing |
+
+---
+
+## Controller mapper app (PC)
+
+`tools/controller_mapper` is a desktop app (Python + Tkinter) that talks to the **car's ESP32 over its USB cable**. It shows the gamepad exactly as the car sees it, tells you which input you just moved or pressed, and lets you map and calibrate the controls. The car then drives with that mapping.
+
+![Controller mapper app, running against the simulated car](docs/images/controller-mapper.png)
+
+### What it does
+
+- **Live view** of both hall-effect sticks, both pressure triggers, the D-pad and every button, with raw, calibrated and after-deadzone values side by side.
+- **Input isolation.** The last input that moved or was pressed is named in large text and flashed on the drawing (`B pressed`, `LX -> right`, `RT released (peak 97 %)`). *Active now* lists everything currently held, and **Input history** keeps a timestamped log.
+- **Raw report bytes.** The pad's raw HID report, with the bytes and bits that changed highlighted. Useful for spotting a button Bluepad32 doesn't decode.
+- **Mapping.** Steering, forward, reverse, arm, stop and speed ± can each be set from a list or with **Learn**: click Learn, then move or press the control. Steering, forward and reverse can be inverted.
+- **Calibration** of the sticks' centre and range and the triggers' rest and full-press values, so worn or uneven hall sensors and triggers still give full range. Deadzones are adjustable.
+- **Car output.** The car's real PWM for each wheel, its state (DISARMED, ARMED, FAILSAFE, RELEASE THROTTLE, NO PAD), ARM and STOP buttons, and the speed limit. A yellow tick previews what the current mapping will do before you send it.
+- **Send / Save.** *Send to car* applies the mapping immediately; *Save in car (flash)* keeps it across power cycles. Export and Import save a mapping to a `.json` file.
+- **Demo mode** with a simulated car and pad, to try everything without hardware.
+
+### Run it
+
+1. Install [Python 3.8+](https://www.python.org/downloads/) (tick *Add to PATH*), then `pip install pyserial`.
+2. Upload `firmware/BT_Car_Drive_BP32` with the **Bluepad32 board**. The app needs this version of the car sketch, which adds the mapping and the `@` serial commands.
+3. **Close the Arduino Serial Monitor.** Only one program can use the COM port.
+4. Double-click **`Start Controller Mapper.bat`**, or run `python controller_mapper.py`.
+5. Pick the ESP32's port (e.g. COM11), click **Connect**, and pair the pad as usual if it isn't connected yet.
+
+Opening the port does **not** reset the ESP32 (DTR and RTS are held low). `Start Demo (no hardware).bat` (or `--demo`) starts the simulated car.
+
+### Workflow
+
+1. **Calibrate…** → leave the sticks and triggers alone for 2 s (centre and rest), then move both sticks in full circles and press both triggers fully, within 10 s.
+2. Check or change the mapping: pick from the list, or click **Learn** and move or press the control.
+3. **Send to car**, then **Save in car (flash)**.
+4. With the wheels off the ground, press **ARM** (or Menu on the pad), press the forward trigger gently, and check that the wheel gauges match the preview.
+
+The car refuses a mapping that would leave it without a stop button, or with arm and stop on the same button. Changing the mapping while the car is armed disarms it.
+
+### Checks
+
+```
+python test_controller_mapper.py          # 12 logic tests: maths, parsing, Learn, calibration
+python controller_mapper.py --selftest    # drives the real GUI with the demo car (13 checks)
+```
+
+The app's wheel preview uses the firmware's own maths, emulated in float32. It matched the sketch on 5000 random cases (2 cases off by one PWM step at exact rounding boundaries).
+
+### Serial protocol (for other tools)
+
+Lines starting with `@` are machine commands; everything else stays the normal human Serial interface.
+
+| Send | Reply / effect |
+|---|---|
+| `@hello` | `@HELLO BT_Car_Drive_BP32 1`, `@CONN …`, `@MAP …`, and starts the stream |
+| `@stream 0\|1` | `@PAD seq lx ly rx ry lt rt dpad buttons misc` every 40 ms, `@CAR armed failsafe needRelease dirL dutyL dirR dutyR limit padConnected msSinceData` every 100 ms |
+| `@raw 0\|1` | `@RAW len b0 b1 …` (decimal) for each HID report |
+| `@map?` / `@state` | `@MAP steer=LX fwd=RT rev=LT … cal_LX=-512,0,511 …` (and `@CONN`) |
+| `@set <key> <value>` | `@OK set <key>` or `@ERR set <key> <reason>`. Keys: `steer fwd rev` (axis `LX LY RX RY LT RT NONE`), `steer_inv fwd_inv rev_inv` (0/1), `arm stop spd_up spd_down` (button `A B X Y LB RB L2 R2 L3 R3 HOME VIEW MENU SHARE DUP DDOWN DLEFT DRIGHT NONE`), `dz_stick dz_trig` (0–50 %), `cal_<axis>` (`min,center,max`) |
+| `@save` / `@load` / `@defaults` | Save the mapping in flash (NVS), reload it, or restore the defaults |
+| `@arm` / `@stop` / `@limit N` | Same as Menu / B / the speed limit |
+
+While the app is streaming, the human `[car] …` status line is muted.
 
 ---
 
@@ -257,6 +341,9 @@ The sketch prints the **actual PWM duty** sent to ENA/ENB (0 = off, 255 = full) 
 | Car sketch: `[car] FAILSAFE` while holding a trigger steady | The pad only sends reports when something changes | Check `i` → *pad updates/s*; raise `FAILSAFE_MS` (see Tuning) |
 | Car sketch: won't drive after a failsafe | By design: the triggers must be released first | Let go of RT and LT, then drive again |
 | Serial port "access denied" | Another program (e.g. the IDE's Serial Monitor) has the port open | Close it, then retry |
+| Mapper app stays on *WAITING* after Connect | The ESP32 runs an older sketch without the `@` commands, or the wrong port is selected | Upload the current `BT_Car_Drive_BP32`; pick the CP210x port |
+| Mapper app: *NO PAD* | The car is running but the pad isn't connected | Press Home on the pad, or pair it from the Serial Monitor first (`s`, then its number) |
+| Car drives strangely after remapping | A wrong axis or invert was saved | *Factory defaults*, then *Save in car*; or `@defaults` then `@save` |
 
 More detail on how these were found is in [`notes/01-bt-gamepad-link.md`](notes/01-bt-gamepad-link.md).
 
