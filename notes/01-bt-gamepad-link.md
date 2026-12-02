@@ -1,5 +1,7 @@
 # Step 1 — Bluetooth gamepad link (EasySMX X10 → ESP32 DevKit V1)
 
+**Status: ✅ working (2 Dec 2026).** The X10 in BT mode is listed, selected over Serial, connected, and its sticks and buttons stream to the Serial Monitor with `BT_Gamepad_Select_BP32` on the Bluepad32 board.
+
 **Goal:** scan for Bluetooth devices, pick one from the Serial Monitor, connect, and read the gamepad.
 
 **Current sketch:** `firmware/BT_Gamepad_Select_BP32`. It uses Bluepad32, supports Classic and BLE, runs at 115200 baud, and includes diagnostics.
@@ -21,6 +23,13 @@
   - Bluepad32 starts BTstack before `setup()`. `NimBLEDevice::init()` then panics (`StoreProhibited` on core 0) or hangs `main` until `task_wdt` aborts.
   - Fix: the NimBLE sketch now `#error`s on that board (`CONFIG_BT_CONTROLLER_ONLY` / `CONFIG_BLUEPAD32_PLATFORM_*`).
   - The local sketch folder `BT_Scan_Select_Connect` must hold the Bluepad32 sketch (`firmware/BT_Gamepad_Select_BP32`).
+- **2 Dec 2026 (mix-up):** the BLE-only sketch was then built on the plain esp32 board.
+  - It ran, but could never list the X10.
+  - The wrong-board `#error` and the banner were reworded to point to the Bluepad32 sketch.
+  - The local folder now mirrors `firmware/` (one correctly named folder per sketch) to stop the files being swapped.
+- **2 Dec 2026 (result):** with the right sketch on the right board, **the X10 connects and input streams correctly**.
+  - The earlier "connected but no input" run was not reproduced.
+  - The build was verified with arduino-cli: `esp32-bluepad32:esp32:esp32`, 4.1.0, 720 KB flash (54%).
 
 ## Decisions
 - Use **Bluepad32** (Arduino board package `esp32_bluepad32`, latest 4.1.0). It has its own BTstack stack, handles Classic + BLE, and includes an Xbox One driver.
@@ -36,9 +45,7 @@
 - Limitation: Bluepad32 only reports HID devices (gamepads, keyboards, mice). Scanning for phones, PCs and other devices will be a separate mode later.
 
 ## Next
-- Read the diagnostics output: which stage it stops at, the HID descriptor size, the raw report count, and the RAW bytes.
-- Fix the input path. Depending on the stage, that means one of:
-  - supply the Xbox HID descriptor,
-  - send a start/output report,
-  - write a custom decoder from the raw bytes.
-- Then: map sticks and buttons to remote actions, and move on to IR / RF / Wi-Fi modes.
+- Confirm reconnection: after pairing, pressing Home in BT mode should reconnect the pad without a new scan.
+- Record the X10's VID/PID, link type and HID descriptor size from the `[diag] 2/4` line in these notes.
+- Step 2: map sticks and buttons to remote actions, and add a mode menu.
+- Then: IR, RF and Wi-Fi modes.
