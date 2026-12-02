@@ -2,7 +2,7 @@
 
 **Sketch:** `firmware/BT_Car_Drive_BP32` (Bluepad32 board). Built on the step-1 sketch: same pairing over Serial, the same diagnostics, and the same commands.
 
-**Status:** built, and compiles with esp32-bluepad32 4.1.0 (731 KB flash, 55 %). **Not yet tested on the car.**
+**Status:** compiles with esp32-bluepad32 4.1.0 (733 KB flash, 55 %). The safety logic was checked in a host simulation. **Not yet tested on the car.**
 
 ## Hardware (as stated)
 - The ESP32 DevKit V1 sits **on the car** and drives the motors directly.
@@ -32,14 +32,35 @@
 - **LEDC across core versions.** Uses `ledcAttach/ledcWrite(pin)` when `ESP_ARDUINO_VERSION_MAJOR >= 3`, else `ledcSetup/ledcAttachPin/ledcWrite(channel)`. The Bluepad32 4.1.0 board package is on core 2.x.
 - **Pins:** ENA 32, IN1 33, IN2 25, ENB 13, IN3 26, IN4 27, LED 2 (on = armed). This avoids the strapping pins and GPIO 14, which pulses at boot.
 
-## Safety
-- The car is disarmed at boot and after every (re)connect. Arming is refused while a trigger is pressed.
-- Disarms when the controller disconnects or the sketch switches to another controller.
-- **Failsafe:** no controller data for `FAILSAFE_MS` (1 s) → the motors ramp to 0. They resume when data returns.
-  - Needed because Bluepad32 4.1.0 doesn't shorten the Bluetooth link supervision timeout; the Classic default is about 20 s.
-  - Risk: if the X10 only reports when something changes, holding a trigger perfectly still could trip it. `i` shows *pad updates/s* to check.
-- Ramping: `RAMP_MS` = 250 ms from 0 to full scale.
-- Scanning is off while a pad is connected. Bluepad32 4.1.0's `scan_stop` only stops inquiry and the ESP32 stays connectable, so the bonded pad can reconnect when Home is pressed.
+## Connection-loss safety (layers; requested 2 Dec 2026)
+1. **Link supervision timeout = 2 s.**
+   - `gap_set_link_supervision_timeout(3200)` (0.625 ms units), queued onto BTstack's thread with `btstack_run_loop_execute_on_main_thread()` from `setup()`.
+   - BTstack writes it on connection complete when the ESP32 is master. Bluepad32 4.1.0 calls `hci_set_master_slave_policy(HCI_ROLE_MASTER)`, so the ESP32 is also master on reconnects the pad starts.
+   - The BTstack default is 0x7D00 = 20 s.
+2. **Data watchdog.**
+   - No pad data for `FAILSAFE_MS` (500 ms) → brake for `BRAKE_MS` (300 ms), then hold at 0.
+   - When data returns, driving resumes only after both triggers are back in the deadzone (`g_needNeutral`), so there's no lurch.
+   - No data for `REARM_AFTER_MS` (3 s) → disarm.
+3. **Disconnect cut on the BT task.** The `on_device_disconnected` wrapper calls `cutMotorsRaw()` (EN = 0, IN = LOW) at once and sets `g_cutRequest`; `loop()` then brakes and disarms.
+4. **Motor watchdog.** An `esp_timer` checks every 50 ms. If the motors are active and `loop()` hasn't refreshed `g_motorKickMs` for `MOTOR_WATCHDOG_MS` (300 ms), it cuts them and `loop()` disarms. The motor test uses `waitKicking()` instead of `delay()` so it doesn't trip.
+5. **Arming.** Disarmed at boot and on every (re)connect. Menu arms only with both triggers released; B brakes and disarms.
+- **Brake:** the L298N fast stop (EN = PWM_MAX, IN1 = IN2 = LOW).
+- **Hardware recommendation:** 10 kΩ pull-downs on ENA/ENB, since the pins float during boot or reset.
+- **Remaining risk:** if the X10 only sends reports on change, holding a trigger perfectly still trips layer 2. `i` shows *pad updates/s* so this can be checked on the car.
+
+## Serial output
+- The status line shows the **PWM duty** per wheel (0–255) with FWD / REV / BRK / ---, at most 5 lines/s, only on change.
+- No hex in normal output. VID/PID was removed from the connect messages, and the Bluepad32 debug log no longer switches on automatically while connecting (`v` still toggles it). Raw HID reports appear only with `r`.
+
+## Host simulation (2 Dec 2026)
+The sketch's control loop was run on a PC with simulated time and pad data:
+- Full RT at a 50 % limit → PWM 173.
+- 0.5 s of silence → FAILSAFE, BRK 255 for 0.3 s, then 0.
+- Data back with RT held → stays at 0. Triggers released → driving again.
+- 3.5 s of silence → disarmed at 3 s.
+- BT disconnect → PWM 0 at once, then disarmed.
+- Loop frozen 0.4 s → watchdog cut the motors, then disarmed.
+- Stick right while stopped → left FWD 148, right REV 148.
 
 ## To verify on the car
 1. `t` motor test with the wheels lifted. Check each wheel's direction, set `INVERT_*` as needed.

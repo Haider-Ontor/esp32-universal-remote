@@ -14,11 +14,19 @@
     B                    STOP and disarm
     D-pad up / down      speed limit +10 % / -10 %   (starts at 50 %)
 
-  Safety
-    - Motors stay off until Menu is pressed, after every (re)connect.
-    - Controller lost, or no data for FAILSAFE_MS  ->  motors stop.
-    - Speed changes are ramped over RAMP_MS (easier on the L298N and battery).
-    - First test with the wheels OFF the ground (use the t command).
+  Connection-loss safety (layers - any one of them stops the car)
+    1. Bluetooth link-loss timeout cut from ~20 s (default) to 2 s, so a
+       dead link is reported quickly.                  LINK_LOSS_TIMEOUT_MS
+    2. Data watchdog: no pad data for 0.5 s -> active brake, then stop.
+       Driving resumes only after both triggers are released; a gap
+       longer than 3 s disarms the car (Menu needed).  FAILSAFE_MS, REARM_AFTER_MS
+    3. Disconnect -> motors cut at once from the Bluetooth task, then
+       brake + disarm.
+    4. Motor watchdog: an independent timer cuts the motors if the main
+       loop stops updating them for 0.3 s.             MOTOR_WATCHDOG_MS
+    5. Motors stay off until Menu is pressed after every (re)connect.
+    Also: speed changes are ramped (RAMP_MS); first test with the wheels
+    OFF the ground (t command).
 
   Wiring  L298N -> ESP32 DevKit V1          (change pins under "car settings")
     ENA -> GPIO 32   IN1 -> GPIO 33   IN2 -> GPIO 25    left motor  on OUT1/OUT2
@@ -27,6 +35,12 @@
     Remove the ENA / ENB jumpers on the L298N so the ESP32 can PWM them.
     Feed the motors from the battery (L298N +12V / VS). Don't power motors
     from the ESP32's USB 5 V: the current spikes reset the board.
+    Recommended: 10 kOhm from ENA to GND and from ENB to GND, so the motors
+    stay off while the ESP32 boots, resets or crashes (its pins float then).
+
+  Serial status line: motor direction and the real PWM duty sent to ENA/ENB
+    [car] left FWD pwm 182   right REV pwm  97   (limit 50 %)
+    (0 = off, 255 = full; FWD / REV / --- coast / BRK brake)
 
   Board : "ESP32 + Bluepad32 Arduino" > "ESP32 Dev Module" (same as step 1)
   Serial: 115200 baud, any line ending
@@ -45,6 +59,7 @@
 #include <ctype.h>
 #include <math.h>
 #include <esp_arduino_version.h>
+#include <esp_timer.h>
 
 // ------------------------------------------------------------------ settings
 static const uint32_t DEFAULT_SCAN_SECONDS = 12;  // Classic inquiry is slow: give it 10 s or more
@@ -71,13 +86,19 @@ static const int      STEER_DEADZONE        = 60;    // of 512: ignore stick dri
 static const float    TURN_GAIN             = 0.7f;  // how hard full stick turns (1.0 = max)
 static const int      DEFAULT_MAX_SPEED_PCT = 50;    // speed limit at start (D-pad changes it)
 static const uint32_t RAMP_MS               = 250;   // time to go from stop to full speed
-static const uint32_t FAILSAFE_MS           = 1000;  // stop if the pad sends nothing this long (0 = off)
+static const uint32_t FAILSAFE_MS           = 500;   // no pad data this long -> brake + stop (0 = off)
+static const uint32_t REARM_AFTER_MS        = 3000;  // no pad data this long -> disarm (Menu needed)
+static const uint32_t BRAKE_MS              = 300;   // active brake time after any safety stop
+static const uint32_t LINK_LOSS_TIMEOUT_MS  = 2000;  // Bluetooth supervision timeout (BTstack default 20 s)
+static const uint32_t MOTOR_WATCHDOG_MS     = 300;   // cut motors if the main loop stalls this long
 
 struct CarMotor {
-  uint8_t en, in1, in2;
-  uint8_t channel;  // LEDC channel (used by Arduino core 2.x)
-  bool    invert;
-  float   current;  // output after ramping, -1..1
+  uint8_t  en, in1, in2;
+  uint8_t  channel;  // LEDC channel (used by Arduino core 2.x)
+  bool     invert;
+  float    current;  // output after ramping, -1..1
+  uint32_t duty;     // PWM duty actually written to EN (0..PWM_MAX)
+  int8_t   dir;      // +1 FWD, -1 REV, 0 coast, 2 brake (as seen at the wheel)
 };
 
 // --------------------------------------------------------- discovered devices
@@ -119,8 +140,8 @@ static uint32_t g_lastPrintMs  = 0;
 static bool     g_padPrint     = false;  // p toggles the gamepad value lines
 
 // ---------------------------------------------------------------- car state
-static CarMotor g_left  = {PIN_ENA, PIN_IN1, PIN_IN2, 0, INVERT_LEFT, 0.0f};
-static CarMotor g_right = {PIN_ENB, PIN_IN3, PIN_IN4, 1, INVERT_RIGHT, 0.0f};
+static CarMotor g_left  = {PIN_ENA, PIN_IN1, PIN_IN2, 0, INVERT_LEFT, 0.0f, 0, 0};
+static CarMotor g_right = {PIN_ENB, PIN_IN3, PIN_IN4, 1, INVERT_RIGHT, 0.0f, 0, 0};
 static PadState g_pad;                    // latest controller state
 static bool     g_padValid       = false;
 static bool     g_armed          = false;
@@ -130,7 +151,19 @@ static float    g_targetL        = 0.0f, g_targetR = 0.0f;
 static uint32_t g_lastDataMs     = 0;
 static uint32_t g_lastStepMs     = 0;
 static uint32_t g_lastCarPrintMs = 0;
-static float    g_printedL       = 0.0f, g_printedR = 0.0f;
+static uint32_t g_printedDutyL   = 0, g_printedDutyR = 0;
+static int8_t   g_printedDirL    = 0, g_printedDirR = 0;
+static bool     g_needNeutral    = false;  // after a failsafe: wait for triggers released
+static uint32_t g_brakeUntilMs   = 0;
+
+// safety flags shared with the Bluetooth task and the watchdog timer
+static volatile bool     g_cutRequest    = false;  // BT task saw a disconnect
+static volatile bool     g_motorsActive  = false;  // any EN pin has duty > 0
+static volatile uint32_t g_motorKickMs   = 0;      // last time loop() updated the motors
+static volatile bool     g_wdTripped     = false;  // watchdog cut the motors
+static volatile bool     g_lstoApplied   = false;  // link-loss timeout set in BTstack
+static bool              g_lstoAnnounced = false;
+static btstack_context_callback_registration_t g_lstoReg;
 static uint32_t g_rateSampleMs   = 0;
 static uint32_t g_rateSampleCount = 0;
 static uint32_t g_dataRate       = 0;     // controller updates per second
@@ -262,7 +295,11 @@ static void diagOnConnected(uni_hid_device_t* d) {
   if (g_origOnConnected) g_origOnConnected(d);
 }
 
+static void cutMotorsRaw();  // defined with the motor code below
+
 static void diagOnDisconnected(uni_hid_device_t* d) {
+  cutMotorsRaw();       // safety layer 3: stop the wheels right now, on the BT task
+  g_cutRequest = true;  // loop() then brakes and disarms
   g_linkUp = false;
   g_evLinkDown = true;
   if (g_origOnDisconnected) g_origOnDisconnected(d);
@@ -334,8 +371,8 @@ static void printDiagnostics() {  // called from loop()
     portENTER_CRITICAL(&g_mux);
     info = g_readyInfo;
     portEXIT_CRITICAL(&g_mux);
-    Serial.printf("[diag] 2/4 Ready after %u ms: name \"%s\", VID 0x%04X, PID 0x%04X, type #%d, link %s\n",
-                  (unsigned)(now - g_linkUpMs), info.name, info.vid, info.pid, info.type,
+    Serial.printf("[diag] 2/4 Ready after %u ms: \"%s\", link %s\n",
+                  (unsigned)(now - g_linkUpMs), info.name,
                   info.protocol == 2 ? "BLE" : info.protocol == 1 ? "Classic" : "?");
     Serial.printf("[diag]     HID descriptor: %u bytes%s, Arduino layer: %s\n", info.descLen,
                   info.descLen == 0 ? " (NONE - decoder has nothing to work with)" : "",
@@ -446,14 +483,22 @@ static void motorInit(CarMotor& m) {
   m.current = 0.0f;
 }
 
+static void refreshActiveFlag() {
+  g_motorsActive = (g_left.duty > 0) || (g_right.duty > 0);
+}
+
 // cmd: -1 = full reverse ... 0 = coast ... +1 = full forward
-static void motorOutput(const CarMotor& m, float cmd) {
+static void motorOutput(CarMotor& m, float cmd) {
+  const float wheelCmd = cmd;  // direction as the driver sees it (before INVERT)
   if (m.invert) cmd = -cmd;
   const float mag = fabsf(cmd);
   if (mag < 0.01f) {
     pwmWrite(m, 0);
     digitalWrite(m.in1, LOW);
     digitalWrite(m.in2, LOW);
+    m.duty = 0;
+    m.dir = 0;
+    refreshActiveFlag();
     return;
   }
   digitalWrite(m.in1, cmd > 0 ? HIGH : LOW);
@@ -462,13 +507,65 @@ static void motorOutput(const CarMotor& m, float cmd) {
   uint32_t duty = MIN_DUTY + (uint32_t)(fminf(mag, 1.0f) * (float)(PWM_MAX - MIN_DUTY) + 0.5f);
   if (duty > PWM_MAX) duty = PWM_MAX;
   pwmWrite(m, duty);
+  m.duty = duty;
+  m.dir = wheelCmd > 0 ? 1 : -1;
+  refreshActiveFlag();
 }
 
-static void stopMotorsNow() {
+// L298N "fast motor stop": EN high with IN1 = IN2 shorts the motor.
+static void motorBrake(CarMotor& m) {
+  digitalWrite(m.in1, LOW);
+  digitalWrite(m.in2, LOW);
+  pwmWrite(m, PWM_MAX);
+  m.duty = PWM_MAX;
+  m.dir = 2;
+  m.current = 0.0f;
+  refreshActiveFlag();
+}
+
+// Hardware-only cut (EN off, IN low). Safe to call from the Bluetooth task or
+// the watchdog timer; loop() does the bookkeeping afterwards.
+static void cutMotorsRaw() {
+  pwmWrite(g_left, 0);
+  pwmWrite(g_right, 0);
+  digitalWrite(g_left.in1, LOW);
+  digitalWrite(g_left.in2, LOW);
+  digitalWrite(g_right.in1, LOW);
+  digitalWrite(g_right.in2, LOW);
+  g_motorsActive = false;
+}
+
+// Stop with a short active brake (BRAKE_MS), then coast. Used by all safety stops.
+static void brakeStop() {
   g_targetL = g_targetR = 0.0f;
-  g_left.current = g_right.current = 0.0f;
-  motorOutput(g_left, 0.0f);
-  motorOutput(g_right, 0.0f);
+  motorBrake(g_left);
+  motorBrake(g_right);
+  g_brakeUntilMs = millis() + BRAKE_MS;
+}
+
+// Safety layer 4: runs every 50 ms on the esp_timer task, independent of loop().
+static void motorWatchdogCb(void* arg) {
+  (void)arg;
+  if (g_motorsActive && millis() - g_motorKickMs > MOTOR_WATCHDOG_MS) {
+    cutMotorsRaw();
+    g_wdTripped = true;
+  }
+}
+
+static void startMotorWatchdog() {
+  esp_timer_create_args_t args = {};
+  args.callback = &motorWatchdogCb;
+  args.name = "motor_wd";
+  esp_timer_handle_t timer;
+  if (esp_timer_create(&args, &timer) == ESP_OK) esp_timer_start_periodic(timer, 50 * 1000);
+}
+
+// Safety layer 1: shorter Bluetooth link-loss timeout. BTstack state may only
+// be touched on its own thread, so this is queued onto it from setup().
+static void applyLinkLossTimeout(void* ctx) {
+  (void)ctx;
+  gap_set_link_supervision_timeout((uint16_t)(LINK_LOSS_TIMEOUT_MS * 1000UL / 625UL));  // 0.625 ms units
+  g_lstoApplied = true;
 }
 
 static float rampToward(float current, float target, float maxStep) {
@@ -503,10 +600,11 @@ static void computeTargets(const PadState& s) {
 }
 
 static void disarm(const char* why) {
-  stopMotorsNow();
+  brakeStop();
   const bool wasArmed = g_armed;
   g_armed = false;
   g_failsafe = false;
+  g_needNeutral = false;
   digitalWrite(PIN_LED, LOW);
   if (wasArmed) Serial.printf("[car] STOPPED and disarmed (%s). Press Menu to arm again.\n", why);
 }
@@ -526,6 +624,7 @@ static void arm() {
   }
   g_armed = true;
   g_failsafe = false;
+  g_needNeutral = false;
   g_lastDataMs = millis();
   digitalWrite(PIN_LED, HIGH);
   Serial.printf("[car] ARMED. RT forward, LT reverse, left stick steers, B stops. Limit %d %%.\n", g_maxSpeedPct);
@@ -549,6 +648,19 @@ static void handlePadButtons(const PadState& now, const PadState& before) {
   if (dpadDown & DPAD_DOWN)         setMaxSpeed(g_maxSpeedPct - 10);
 }
 
+static const char* dirText(int8_t dir) {
+  switch (dir) {
+    case 1:  return "FWD";
+    case -1: return "REV";
+    case 2:  return "BRK";
+    default: return "---";
+  }
+}
+
+static bool triggersReleased() {
+  return g_padValid && g_pad.rt <= TRIGGER_DEADZONE && g_pad.lt <= TRIGGER_DEADZONE;
+}
+
 // Runs every 10 ms: safety checks, ramping, motor output, status line.
 static void updateCar() {
   const uint32_t now = millis();
@@ -562,49 +674,91 @@ static void updateCar() {
     g_rateSampleMs = now;
   }
 
+  // ---- safety checks (any of them stops the car)
+  if (g_cutRequest) {                        // layer 3: BT task reported a disconnect
+    g_cutRequest = false;
+    disarm("Bluetooth link lost");
+  }
+  if (g_wdTripped) {                         // layer 4: watchdog had to cut the motors
+    g_wdTripped = false;
+    disarm("motor watchdog: control loop stalled");
+  }
   if (g_armed && !(g_ctl && g_ctl->isConnected())) disarm("controller lost");
 
-  const bool fs = g_armed && FAILSAFE_MS > 0 && (now - g_lastDataMs > FAILSAFE_MS);
-  if (fs != g_failsafe) {
-    g_failsafe = fs;
-    Serial.println(fs ? "[car] FAILSAFE: no data from the pad - motors stopped."
-                      : "[car] Pad data back - driving again.");
+  const uint32_t silentMs = now - g_lastDataMs;
+  if (g_armed && REARM_AFTER_MS > 0 && silentMs > REARM_AFTER_MS) {
+    disarm("no pad data for 3 s");           // layer 2b: long gap -> disarm
+  }
+  const bool fs = g_armed && FAILSAFE_MS > 0 && silentMs > FAILSAFE_MS;
+  if (fs && !g_failsafe) {                   // layer 2: short gap -> brake, hold
+    g_failsafe = true;
+    g_needNeutral = true;
+    brakeStop();
+    Serial.println("[car] FAILSAFE: no pad data - braking. Release both triggers to drive again.");
+  } else if (!fs && g_failsafe) {
+    g_failsafe = false;
+    Serial.println("[car] Pad data back. Release both triggers to drive again.");
+  }
+  if (g_armed && g_needNeutral && !g_failsafe && triggersReleased()) {
+    g_needNeutral = false;
+    Serial.println("[car] Triggers released - driving enabled again.");
   }
 
-  float tl = 0.0f, tr = 0.0f;
-  if (g_armed && !g_failsafe) {
-    tl = g_targetL;
-    tr = g_targetR;
+  // ---- motor output: brake window, then ramp toward the target
+  g_motorKickMs = now;  // tells the motor watchdog that loop() is alive
+  if ((int32_t)(g_brakeUntilMs - now) > 0) {
+    motorBrake(g_left);
+    motorBrake(g_right);
+  } else {
+    float tl = 0.0f, tr = 0.0f;
+    if (g_armed && !g_failsafe && !g_needNeutral) {
+      tl = g_targetL;
+      tr = g_targetR;
+    }
+    const float step = (float)dt / (float)RAMP_MS;
+    g_left.current  = rampToward(g_left.current, tl, step);
+    g_right.current = rampToward(g_right.current, tr, step);
+    motorOutput(g_left, g_left.current);
+    motorOutput(g_right, g_right.current);
   }
-  const float step = (float)dt / (float)RAMP_MS;
-  g_left.current  = rampToward(g_left.current, tl, step);
-  g_right.current = rampToward(g_right.current, tr, step);
-  motorOutput(g_left, g_left.current);
-  motorOutput(g_right, g_right.current);
 
-  // Status: at most 5 lines/s, only when an output moves by more than 2 %.
-  if (now - g_lastCarPrintMs >= 200 &&
-      (fabsf(g_left.current - g_printedL) > 0.02f || fabsf(g_right.current - g_printedR) > 0.02f)) {
+  // ---- status: PWM duty per wheel, at most 5 lines/s, only when it changes
+  const bool changed = g_left.dir != g_printedDirL || g_right.dir != g_printedDirR ||
+                       abs((int)g_left.duty - (int)g_printedDutyL) > 3 ||
+                       abs((int)g_right.duty - (int)g_printedDutyR) > 3;
+  if (changed && now - g_lastCarPrintMs >= 200) {
     g_lastCarPrintMs = now;
-    g_printedL = g_left.current;
-    g_printedR = g_right.current;
-    Serial.printf("[car] left %+4d %%   right %+4d %%   (limit %d %%)\n",
-                  (int)lroundf(g_left.current * 100.0f), (int)lroundf(g_right.current * 100.0f), g_maxSpeedPct);
+    g_printedDutyL = g_left.duty;
+    g_printedDutyR = g_right.duty;
+    g_printedDirL = g_left.dir;
+    g_printedDirR = g_right.dir;
+    Serial.printf("[car] left %s pwm %3u   right %s pwm %3u   (limit %d %%)\n",
+                  dirText(g_left.dir), (unsigned)g_left.duty,
+                  dirText(g_right.dir), (unsigned)g_right.duty, g_maxSpeedPct);
+  }
+}
+
+static void waitKicking(uint32_t ms) {  // delay() that keeps the motor watchdog fed
+  const uint32_t t0 = millis();
+  while (millis() - t0 < ms) {
+    g_motorKickMs = millis();
+    delay(10);
   }
 }
 
 static void motorTest() {
   disarm("motor test");
-  Serial.println("[test] Wheels OFF the ground! Each step runs 0.6 s at 40 %.");
+  waitKicking(BRAKE_MS);
+  Serial.println("[test] Wheels OFF the ground! Each step runs 0.6 s at 40 % of full speed.");
   CarMotor* motors[4] = {&g_left, &g_left, &g_right, &g_right};
   const float values[4] = {0.4f, -0.4f, 0.4f, -0.4f};
   const char* labels[4] = {"LEFT forward", "LEFT reverse", "RIGHT forward", "RIGHT reverse"};
   for (int i = 0; i < 4; i++) {
-    Serial.printf("[test] %s\n", labels[i]);
     motorOutput(*motors[i], values[i]);
-    delay(600);
+    Serial.printf("[test] %-13s  %s pwm %u\n", labels[i], dirText(motors[i]->dir), (unsigned)motors[i]->duty);
+    waitKicking(600);
     motorOutput(*motors[i], 0.0f);
-    delay(400);
+    waitKicking(400);
   }
   Serial.println("[test] Done. Wrong direction on a wheel: set INVERT_LEFT / INVERT_RIGHT.");
   Serial.println("[test] Left and right swapped: swap the two motor pin groups.");
@@ -704,11 +858,8 @@ static void selectDevice(int n) {
   g_lastReminderMs = millis();
 
   BP32.enableNewBluetoothConnections(true);
-  g_verbose = true;  // show Bluepad32's own messages while it connects
-  g_verboseOffAtMs = 0;
   Serial.printf("\nSelected %s [%s].\n", g_targetName, a);
   Serial.println("Connecting the next time it is heard (usually within 15 s). Keep it in pairing mode. x cancels.");
-  Serial.println("(Bluepad32 debug log is ON while connecting - please copy everything from here on.)");
 }
 
 // ------------------------------------------------- Bluepad32 callbacks
@@ -737,7 +888,7 @@ static void onConnectedController(ControllerPtr ctl) {
   }
   Serial.println();
   Serial.printf("Connected: %s [%s]\n", ctl->getModelName().c_str(), a);
-  Serial.printf("  VID 0x%04X  PID 0x%04X  link: %s\n", p.vendor_id, p.product_id, link);
+  Serial.printf("  link: %s\n", link);
   if (ctl->battery() > 0) Serial.printf("  battery: %d%%\n", ctl->battery() * 100 / 255);
   Serial.println("[car] Pad ready. Press Menu to arm, then RT to drive (wheels off the ground for the first try).");
 }
@@ -811,10 +962,13 @@ static void printStatus() {
     Serial.println("Not connected.");
   }
   if (g_haveTarget) Serial.printf("Waiting to connect to %s.\n", g_targetName);
-  Serial.printf("Car: %s%s, limit %d %%, left %+d %%, right %+d %%, pad updates %u/s\n",
-                g_armed ? "ARMED" : "disarmed", g_failsafe ? " (FAILSAFE)" : "", g_maxSpeedPct,
-                (int)lroundf(g_left.current * 100.0f), (int)lroundf(g_right.current * 100.0f),
-                (unsigned)g_dataRate);
+  Serial.printf("Car: %s%s%s, limit %d %%, left %s pwm %u, right %s pwm %u\n",
+                g_armed ? "ARMED" : "disarmed", g_failsafe ? " (FAILSAFE)" : "",
+                g_needNeutral ? " (release triggers)" : "", g_maxSpeedPct,
+                dirText(g_left.dir), (unsigned)g_left.duty, dirText(g_right.dir), (unsigned)g_right.duty);
+  Serial.printf("Safety: pad updates %u/s, last data %u ms ago, failsafe %u ms, link-loss timeout %s\n",
+                (unsigned)g_dataRate, (unsigned)(millis() - g_lastDataMs), (unsigned)FAILSAFE_MS,
+                g_lstoApplied ? "2 s (set)" : "default (not set yet)");
   Serial.printf("Link: %s, raw reports: %u, decoded updates: %u, class: %s\n", g_linkUp ? "up" : "down",
                 (unsigned)g_rawCount, (unsigned)g_dataCount, className(g_dataClass));
   Serial.printf("Raw report printing: %s, Bluepad32 debug log: %s\n", g_rawMode ? "on" : "off",
@@ -935,6 +1089,7 @@ void setup() {
   digitalWrite(PIN_LED, LOW);
   motorInit(g_left);
   motorInit(g_right);
+  startMotorWatchdog();
 
   // Install the selection hook and diagnostic wrappers before Bluepad32
   // connects to anything.
@@ -945,6 +1100,10 @@ void setup() {
 
   BP32.setup(&onConnectedController, &onDisconnectedController);
   BP32.enableVirtualDevice(false);  // no extra "mouse" device for touchpad pads
+
+  g_lstoReg.callback = &applyLinkLossTimeout;
+  g_lstoReg.context = nullptr;
+  btstack_run_loop_execute_on_main_thread(&g_lstoReg);
 
   printBanner();
 }
@@ -979,6 +1138,10 @@ void loop() {
     g_pendingFresh = true;
   }
   updateCar();
+  if (g_lstoApplied && !g_lstoAnnounced) {
+    g_lstoAnnounced = true;
+    Serial.println("[safety] Bluetooth link-loss timeout set to 2 s (BTstack default is 20 s).");
+  }
 
   const uint32_t now = millis();
   if (g_padPrint && g_pendingFresh && now - g_lastPrintMs >= PRINT_INTERVAL_MS) {
