@@ -6,8 +6,10 @@
 
   Target pad : EasySMX X10, rear switch on "BT". In this mode it presents
                itself as "Xbox Wireless Controller".
-  Board      : ESP32 DevKit V1  ->  Tools > Board > "ESP32 Dev Module"
+  Board      : ESP32 DevKit V1  ->  Tools > Board > esp32 > "ESP32 Dev Module"
                                     (or "DOIT ESP32 DEVKIT V1")
+               NOT "ESP32 + Bluepad32 Arduino": that board starts its own
+               Bluetooth stack first, and this sketch then crash-loops.
   Library    : NimBLE-Arduino by h2zero, version 2.x (Library Manager)
                PlatformIO: lib_deps = h2zero/NimBLE-Arduino@^2.6.0
   Serial     : 115200 baud, any line-ending setting works
@@ -31,6 +33,11 @@
 #include <algorithm>
 #include <string.h>
 #include <ctype.h>
+
+// Stop the build on the Bluepad32 board package instead of crash-looping at boot.
+#if defined(CONFIG_BLUEPAD32_PLATFORM_CUSTOM) || defined(CONFIG_BLUEPAD32_PLATFORM_ARDUINO) || defined(CONFIG_BT_CONTROLLER_ONLY)
+#error "Wrong board: select Tools > Board > esp32 > ESP32 Dev Module (not 'ESP32 + Bluepad32 Arduino') for this NimBLE sketch."
+#endif
 
 // ------------------------------------------------------------------ settings
 static const uint32_t DEFAULT_SCAN_SECONDS = 5;

@@ -34,6 +34,8 @@ Serial commands: `s` scan · `1`,`2`… connect · `l` list · `x` cancel · `d`
 
 Use the normal **esp32** board (*ESP32 Dev Module*). Install **NimBLE-Arduino** (h2zero, v2.x) from Library Manager. Serial Monitor at 115200.
 
+> **Don't build it with the Bluepad32 board selected.** That board starts its own Bluetooth stack before `setup()`, so NimBLE crashes (`StoreProhibited`) or hangs (`task_wdt`) and the ESP32 reboots in a loop. The sketch now stops the build with an error if the wrong board is selected.
+
 ## Hardware
 
 - ESP32 DevKit V1 (ESP32-WROOM-32)

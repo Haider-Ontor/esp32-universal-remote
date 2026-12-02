@@ -16,6 +16,11 @@
   - In Bluepad32 4.1.0, `uni_hid_device_process_controller()` forwards every processed report, so at least an all-zeros line should have printed.
   - Not even that appeared. So either no reports reached the parser, or the device never reached the "ready" state.
   - A diagnostics build was added to tell these apart. Waiting on its Serial output.
+- **2 Dec 2026 (crash loop):** the ESP32 rebooted in a loop.
+  - The serial log showed the **NimBLE** sketch running on the **Bluepad32 board package**.
+  - Bluepad32 starts BTstack before `setup()`. `NimBLEDevice::init()` then panics (`StoreProhibited` on core 0) or hangs `main` until `task_wdt` aborts.
+  - Fix: the NimBLE sketch now `#error`s on that board (`CONFIG_BT_CONTROLLER_ONLY` / `CONFIG_BLUEPAD32_PLATFORM_*`).
+  - The local sketch folder `BT_Scan_Select_Connect` must hold the Bluepad32 sketch (`firmware/BT_Gamepad_Select_BP32`).
 
 ## Decisions
 - Use **Bluepad32** (Arduino board package `esp32_bluepad32`, latest 4.1.0). It has its own BTstack stack, handles Classic + BLE, and includes an Xbox One driver.
