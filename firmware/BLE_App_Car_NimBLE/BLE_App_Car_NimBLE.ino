@@ -73,7 +73,8 @@
 #endif
 
 // ------------------------------------------------------------------ Bluetooth
-static const char* DEVICE_NAME = "ESP32-Car";  // the app lists devices whose name starts with "ESP32-Car"
+static const char* DEVICE_NAME = "ESP32-Car";  // full name, shown in the app's Connect list
+static const char* SHORT_NAME  = "ESP32-C";    // fits in the main advert beside the 128-bit service UUID
 #define UUID_SERVICE   "7e1a0001-3c5d-4b8e-9f21-6a4c2d8e1b70"
 #define UUID_CONTROL   "7e1a0002-3c5d-4b8e-9f21-6a4c2d8e1b70"
 #define UUID_TELEMETRY "7e1a0003-3c5d-4b8e-9f21-6a4c2d8e1b70"
@@ -83,6 +84,8 @@ static const uint16_t CONN_INTERVAL_MIN = 6;    // 7.5 ms (units of 1.25 ms), as
 static const uint16_t CONN_INTERVAL_MAX = 12;   // 15 ms
 static const uint16_t CONN_TIMEOUT_10MS = 100;  // 1 s: the link counts as lost after this
 static const uint32_t TELEMETRY_MS      = 100;  // status to the app, 10 times a second
+static const uint16_t ADV_INTERVAL_MIN  = 32;   // advertise every 20-40 ms (units of 0.625 ms):
+static const uint16_t ADV_INTERVAL_MAX  = 64;   //   phones find the car within a second
 
 // --------------------------------------------------------------- car settings
 // L298N pins. Left motor = ENA / IN1 / IN2, right motor = ENB / IN3 / IN4.
@@ -235,6 +238,8 @@ static int8_t        g_rssi        = 0;       // dBm as the car hears the phone,
 static uint32_t      g_lastRssiMs  = 0;
 static uint32_t      g_lastTelemetryMs = 0;
 static uint32_t      g_lastAdvCheckMs  = 0;
+static uint32_t      g_lastWaitMsgMs   = 0;
+static bool          g_advOk           = false;  // advertising started without an error
 static uint8_t       g_cfgRev      = 0;       // +1 on every settings change (the app re-reads them)
 static uint32_t      g_cfgSaveAtMs = 0;       // 0 = nothing to save
 static uint16_t      g_battMv      = 0;
@@ -540,18 +545,31 @@ static void setupBle() {
   publishConfig();
   svc->start();
 
-  // A 128-bit service UUID plus the name do not fit in one 31-byte advert,
-  // so the UUID goes in the advert and the name in the scan response.
+  // Advertising. The main advert (max 31 bytes) is what every scanner sees, so
+  // it carries the service UUID (the app filters on it) AND a name:
+  //   flags 3 + 128-bit UUID 18 + short name "ESP32-C" 9 = 30 bytes.
+  // The scan response, sent when a phone asks for more, has the full name.
   NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
+  adv->setConnectableMode(BLE_GAP_CONN_MODE_UND);   // any phone may connect
+  adv->setDiscoverableMode(BLE_GAP_DISC_MODE_GEN);  // visible to scans at all times
+  adv->setMinInterval(ADV_INTERVAL_MIN);
+  adv->setMaxInterval(ADV_INTERVAL_MAX);
   NimBLEAdvertisementData advData;
   advData.setFlags(BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP);
   advData.addServiceUUID(NimBLEUUID(UUID_SERVICE));
+  advData.setName(SHORT_NAME, false);  // "shortened local name"
   NimBLEAdvertisementData scanData;
-  scanData.setName(DEVICE_NAME);
+  scanData.setName(DEVICE_NAME);       // "complete local name"
   adv->enableScanResponse(true);
-  adv->setAdvertisementData(advData);
-  adv->setScanResponseData(scanData);
-  adv->start();
+  const bool dataOk = adv->setAdvertisementData(advData) && adv->setScanResponseData(scanData);
+  g_advOk = dataOk && adv->start();
+  if (g_advOk) {
+    Serial.printf("[ble] Advertising as \"%s\", address %s\n", DEVICE_NAME,
+                  NimBLEDevice::getAddress().toString().c_str());
+  } else {
+    Serial.printf("[ble] ERROR: advertising did not start (%s). Retrying every second.\n",
+                  dataOk ? "start failed" : "advert data rejected");
+  }
 }
 
 // ---------------------------------------------------------------- car logic
@@ -925,7 +943,19 @@ static void handleBleEvents() {
   // NimBLE restarts advertising after a disconnect; this is a backstop.
   if (!g_linkUp && now - g_lastAdvCheckMs >= 1000) {
     g_lastAdvCheckMs = now;
-    if (!NimBLEDevice::getAdvertising()->isAdvertising()) NimBLEDevice::startAdvertising();
+    if (!NimBLEDevice::getAdvertising()->isAdvertising()) {
+      const bool ok = NimBLEDevice::getAdvertising()->start();
+      if (ok != g_advOk) {
+        g_advOk = ok;
+        Serial.println(ok ? "[ble] Advertising started." : "[ble] ERROR: advertising will not start.");
+      }
+    }
+  }
+  if (!g_linkUp && now - g_lastWaitMsgMs >= 10000) {  // every 10 s while waiting
+    g_lastWaitMsgMs = now;
+    Serial.printf("[ble] Waiting for the phone - %s as \"%s\" (%s). Open the app and tap Connect.\n",
+                  NimBLEDevice::getAdvertising()->isAdvertising() ? "advertising" : "NOT advertising",
+                  DEVICE_NAME, NimBLEDevice::getAddress().toString().c_str());
   }
 }
 
@@ -981,7 +1011,9 @@ static void printStatus() {
       Serial.println("Phone connected.");
     }
   } else {
-    Serial.printf("Waiting for the phone (advertising as \"%s\").\n", DEVICE_NAME);
+    Serial.printf("Waiting for the phone: %s as \"%s\", address %s\n",
+                  NimBLEDevice::getAdvertising()->isAdvertising() ? "advertising" : "NOT advertising",
+                  DEVICE_NAME, NimBLEDevice::getAddress().toString().c_str());
   }
   Serial.printf("Car: %s%s%s, left %s pwm %u, right %s pwm %u, last stop: %s\n", g_armed ? "ARMED" : "disarmed",
                 g_failsafe ? " (FAILSAFE)" : "", (g_armed && g_needNeutral) ? " (centre sticks)" : "",
@@ -1009,7 +1041,9 @@ static void printBanner() {
   Serial.println("==============================================================");
   Serial.println(" ESP32 Universal Remote - step 2c: phone app car (BLE, L298N)");
   Serial.println("==============================================================");
-  Serial.printf(" Open the app in Chrome on the phone, tap Connect, pick \"%s\".\n", DEVICE_NAME);
+  Serial.printf(" In the phone app tap Connect and pick \"%s\".\n", DEVICE_NAME);
+  Serial.println(" It is a Bluetooth LE device: connect from the app, do NOT pair it in");
+  Serial.println(" the phone's Bluetooth settings (it may not be listed there at all).");
   Serial.println(" Hold ARM to drive. STOP brakes. Trim and speed are in the app.");
   printConfig();
   printHelp();

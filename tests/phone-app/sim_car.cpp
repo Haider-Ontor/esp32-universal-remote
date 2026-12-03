@@ -88,6 +88,12 @@ int main() {
   CHECK(adv->isAdvertising(), "advertising after boot");
   CHECK(adv->adv.uuids.size() == 1 && adv->adv.uuids[0] == UUID_SERVICE, "service UUID in the advert");
   CHECK(adv->scanResp && adv->scan.name == "ESP32-Car", "name in scan response");
+  CHECK(adv->adv.shortName == "ESP32-C", "short name in the main advert");
+  CHECK(adv->adv.payloadSize() <= 31 && adv->scan.payloadSize() <= 31, "advert %zu bytes, scan response %zu bytes (max 31)",
+        adv->adv.payloadSize(), adv->scan.payloadSize());
+  CHECK(adv->connMode == BLE_GAP_CONN_MODE_UND && adv->discMode == BLE_GAP_DISC_MODE_GEN, "connectable + general discoverable");
+  CHECK(adv->minInt == 32 && adv->maxInt == 64, "fast advertising 20-40 ms");
+  CHECK(Serial.log.find("[ble] Advertising as \"ESP32-Car\", address 24:6f:28:aa:bb:cc") != std::string::npos, "boot log shows advertising + address");
   CHECK(NimBLEDevice::power == 9, "tx power %d", NimBLEDevice::power);
   CHECK(dutyL() == 0 && dutyR() == 0, "motors off at boot");
   CTRL = g_server->find(UUID_CONTROL); TELEM = g_server->find(UUID_TELEMETRY); CFG = g_server->find(UUID_CONFIG);
@@ -256,6 +262,11 @@ int main() {
   g_cfg = CONFIG_DEFAULTS;
   loadConfig();  // as after a reboot
   CHECK(g_cfg.trimPct == 10, "trim survives reboot (%d)", g_cfg.trimPct);
+
+  printf("== waiting reminder\n");
+  disconnectPhone(); Serial.log.clear(); run(10500);
+  CHECK(Serial.log.find("[ble] Waiting for the phone - advertising as \"ESP32-Car\"") != std::string::npos, "reminder while waiting");
+  connectPhone(); run(100, &js_ctrl_idle);
 
   printf("== serial commands\n");
   Serial.log.clear();
