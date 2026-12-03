@@ -26,8 +26,12 @@ print "[car] left FWD pwm 189   right ..." lines (e.g. BT_Car_Drive_BP32) work t
 at their slower update rate.
 
 Keys:  R restart   P pause   B recharge batteries   S sonar beams on/off
-       1 / 2 / 3  car 2: computer / W A S D keys / parked
+       C  car 1: next serial port / arrow keys     1 / 2 / 3  car 2: computer / W A S D keys / parked
        arrow keys: car 1 when there is no ESP32      Esc: quit
+Plug the ESP32 in at any time: the simulator connects as soon as it appears.
+
+Windows app: ESP32-Car-Sim.exe from the repo's "car-sim-latest" release runs
+this script without Python (built by .github/workflows/android-apk.yml).
 """
 import argparse
 import math
@@ -474,7 +478,15 @@ class EspLink:
         self.cmd, self.flags, self.mode = (0.0, 0.0, False), 0, None
         self.last_rx, self.rate, self._count, self._t0 = 0.0, 0, 0, time.time()
         self.status, self.log = "opening port", deque(maxlen=5)
+        self.alive = True
         threading.Thread(target=self._run, daemon=True).start()
+
+    def stop(self):
+        self.alive = False
+        try:
+            self.ser and self.ser.close()
+        except Exception:
+            pass
 
     def _open(self):
         s = serial.Serial()
@@ -489,13 +501,13 @@ class EspLink:
                 self.ser.write((text + "\n").encode())
 
     def _run(self):
-        while True:
+        while self.alive:
             try:
                 self.ser = self._open()
                 self.status = "port open, waiting for the car"
                 self._send("sim 1")
                 ka = time.time()
-                while True:
+                while self.alive:
                     raw = self.ser.readline()
                     if raw:
                         self._line(raw.decode("utf-8", "replace").strip())
@@ -509,7 +521,8 @@ class EspLink:
                 except Exception:
                     pass
                 self.ser = None
-                time.sleep(2)
+                if self.alive:
+                    time.sleep(2)
 
     def _line(self, line):
         m = self.STREAM.match(line)
@@ -555,6 +568,25 @@ class EspLink:
             car.status = ("FAILSAFE" if f & 2 else "CENTRE STICKS" if f & 16 else "ARMED" if f & 1
                           else "disarmed" if f & 8 else "phone not connected") + f"  {self.rate}/s"
         return l, r
+
+
+def all_ports():  # ESP32-looking ports first
+    if serial is None:
+        return []
+    esp = find_esp_ports()
+    return esp + [p.device for p in serial.tools.list_ports.comports() if p.device not in esp]
+
+
+def window_icon():
+    """Small icon for the window title bar: a blue car crossing a chequered line."""
+    ic = pygame.Surface((64, 64), pygame.SRCALPHA)
+    pygame.draw.rect(ic, (11, 15, 20), (0, 0, 64, 64), border_radius=14)
+    for r in range(6):
+        for c in range(2):
+            pygame.draw.rect(ic, (235, 235, 235) if (r + c) % 2 else (25, 25, 25), (40 + c * 6, 8 + r * 8, 6, 8))
+    pygame.draw.rect(ic, (30, 136, 229), (8, 22, 36, 20), border_radius=6)
+    pygame.draw.rect(ic, (20, 30, 40), (30, 26, 7, 12), border_radius=2)
+    return ic
 
 
 def find_esp_ports():
@@ -795,7 +827,7 @@ class View:
         for line in links_text:
             self.text(line, (x0, y), self.small, MUTED)
             y += 15
-        help_lines = ["R restart  P pause  B recharge  S beams", "1/2/3 car 2: computer/WASD/parked  Esc quit"]
+        help_lines = ["R restart  P pause  B recharge  S beams  C car 1 port", "1/2/3 car 2: computer/WASD/parked  Esc quit"]
         for i, h in enumerate(help_lines):
             self.text(h, (x0, H - 40 + i * 16), self.small, MUTED)
 
@@ -824,6 +856,7 @@ def main():
     W, H = (int(v) for v in args.size.lower().split("x"))
     screen = pygame.display.set_mode((W, H))
     pygame.display.set_caption("ESP32 GP - car simulator")
+    pygame.display.set_icon(window_icon())
     track = Track(TRACK_POINTS, TRACK_W)
     obstacles = [Obstacle(track, *o) for o in OBSTACLES]
     view = View(screen, track, (0, 0, W - 340, H))
@@ -837,7 +870,8 @@ def main():
         else:
             port = args.port or next(iter(find_esp_ports()), None)
             if port is None:
-                notes.append("No ESP32 port found: car 1 on the arrow keys (--port COMx)")
+                notes.append("No ESP32 found yet: car 1 on the arrow keys.")
+                notes.append("Plug it in (found automatically) or press C.")
     if port:
         d1 = EspLink(port)
         links.append(d1)
@@ -850,10 +884,27 @@ def main():
         links.append(d2)
     else:
         d2 = {"ai": ai, "keys": wasd, "off": ParkedDriver()}[args.car2]
+    arrows = d1 if isinstance(d1, KeyDriver) else KeyDriver((pygame.K_UP, pygame.K_DOWN, pygame.K_LEFT, pygame.K_RIGHT), "arrow keys")
     if args.frames and not port:  # self-test without hardware: both cars on the computer
         d1 = AiDriver(track, obstacles, skill=0.9)
     cars = [Car("Car 1", CAR_COLOURS[0], d1), Car("Car 2", CAR_COLOURS[1], d2)]
     race = Race(track, obstacles, cars)
+    # without --port: keep looking for an ESP32 until one is plugged in
+    auto_scan = port is None and not args.no_serial and serial is not None and not args.frames
+    next_scan = 0.0
+
+    def set_car1(source):  # a port name, or "keys"
+        old = cars[0].driver
+        if isinstance(old, EspLink):
+            old.stop()
+            links.remove(old)
+        notes.clear()
+        if source == "keys":
+            cars[0].driver, cars[0].status = arrows, ""
+        else:
+            lk = EspLink(source)
+            links.insert(0, lk)
+            cars[0].driver = lk
 
     clock = pygame.time.Clock()
     show_beams, frame, next_sense, next_send = True, 0, 0.0, 0.0
@@ -875,8 +926,19 @@ def main():
                         c.batt.recharge()
                 elif ev.key == pygame.K_s:
                     show_beams = not show_beams
+                elif ev.key == pygame.K_c:  # car 1: next serial port, then the arrow keys
+                    choices = [p for p in all_ports() if p != args.port2] + ["keys"]
+                    cur = cars[0].driver.port if isinstance(cars[0].driver, EspLink) else "keys"
+                    set_car1(choices[(choices.index(cur) + 1) % len(choices)] if cur in choices else choices[0])
+                    auto_scan = False
                 elif ev.key in (pygame.K_1, pygame.K_2, pygame.K_3) and not args.port2:
                     cars[1].driver = {pygame.K_1: ai, pygame.K_2: wasd, pygame.K_3: ParkedDriver()}[ev.key]
+        if auto_scan and time.time() >= next_scan:  # ESP32 plugged in after start-up
+            next_scan = time.time() + 3
+            found = find_esp_ports()
+            if found:
+                set_car1(found[0])
+                auto_scan = False
         race.step(dt)
         now = race.t if args.frames and not port else time.time()
         if now >= next_sense or now < next_sense - 1:  # sonar 15 times a second

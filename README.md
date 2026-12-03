@@ -342,7 +342,8 @@ Drive the car from an Android phone over Bluetooth (Classic serial; BLE also sup
 - **The race:** a top-down track with cones and boxes, and two cars racing 5 laps (car 2 is a computer driver, W A S D keys, or a second ESP32).
 - **The status panel:** lap times, speed, wheel output, battery, sonar and hits.
 - **Simulated battery and sonar:** each car has a 2S battery (drains with throttle, sags under load, slows the car) and an HC-SR04-style sonar. Car 1's battery and sonar go back to the ESP32, so the **phone app shows them live**.
-- **Run:** `pip install pygame pyserial`, close the Arduino Serial Monitor, then `python tools/car_sim/car_sim.py` (it finds the ESP32's port; `--port COM5` to choose, `--no-serial` to drive with the arrow keys).
+- **Windows app (no Python needed):** download **ESP32-Car-Sim.exe** from the [car-sim-latest release](../../releases/tag/car-sim-latest), put it on the desktop and double-click it. It finds the ESP32 by itself (also when plugged in later); **C** switches car 1 between ports and the arrow keys.
+- **Or from Python:** `pip install pygame pyserial`, close the Arduino Serial Monitor, then `python tools/car_sim/car_sim.py` (`--port COM5` to choose a port, `--no-serial` to drive with the arrow keys).
 - **Needs:** `firmware/BT_App_Car` (serial command `sim 1`, sent by the simulator). Sketches that print `[car] left FWD pwm …` lines, such as `BT_Car_Drive_BP32`, work too, at their slower rate.
 
 ---

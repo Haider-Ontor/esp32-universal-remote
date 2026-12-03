@@ -1,13 +1,16 @@
-# Builds the Android app (APK) for the ESP32 BLE car and publishes it on the
-# "apk-latest" release, so the phone can download it directly.
-# Runs when the app or the Android project changes, or by hand (Actions > Android APK > Run workflow).
-name: Android APK
+# Builds the apps and publishes them as releases, ready to download:
+#   apk      - the Android app (APK) for the car       -> release "apk-latest"
+#   car-sim  - the PC race simulator as a Windows .exe -> release "car-sim-latest"
+# Runs when the app, the Android project or the simulator changes, or by hand
+# (Actions > Build apps > Run workflow).
+name: Build apps
 
 on:
   push:
     paths:
       - 'app/**'
       - 'android-app/**'
+      - 'tools/car_sim/**'
       - '.github/workflows/android-apk.yml'
   workflow_dispatch:
 
@@ -68,3 +71,53 @@ jobs:
             gh release edit apk-latest --notes "$NOTES"
           fi
           gh release upload apk-latest ESP32-Car-Remote.apk --clobber
+
+  car-sim:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Build ESP32-Car-Sim.exe (one file, no Python needed to run it)
+        working-directory: tools/car_sim
+        run: |
+          python -m pip install --upgrade pip
+          pip install pygame==2.6.1 pyserial==3.5 pyinstaller
+          pyinstaller --onefile --windowed --name ESP32-Car-Sim --icon car_sim.ico --exclude-module pkg_resources car_sim.py
+
+      - name: Start-up test (2 s of race off-screen, saves a picture)
+        working-directory: tools/car_sim
+        shell: pwsh
+        env:
+          SDL_VIDEODRIVER: dummy
+          SDL_AUDIODRIVER: dummy
+        run: |
+          $p = Start-Process -FilePath dist\ESP32-Car-Sim.exe -ArgumentList '--no-serial','--frames','120','--shot','startup-test.png' -Wait -PassThru
+          if ($p.ExitCode -ne 0 -or -not (Test-Path startup-test.png)) { throw "start-up test failed (exit code $($p.ExitCode))" }
+          Write-Host "start-up test passed"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ESP32-Car-Sim-windows
+          path: |
+            tools/car_sim/dist/ESP32-Car-Sim.exe
+            tools/car_sim/startup-test.png
+
+      - name: Publish on the car-sim-latest release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          NOTES="ESP32 Car Sim for Windows, build ${{ github.run_number }} from ${GITHUB_SHA::7} (branch ${{ github.ref_name }}).
+          Download ESP32-Car-Sim.exe, put it on the desktop and double-click it. No Python needed.
+          Windows may say it protected your PC (the app is not signed): More info > Run anyway.
+          Plug in the ESP32 running firmware/BT_App_Car (close the Arduino Serial Monitor first); press C to pick a port."
+          if ! gh release view car-sim-latest >/dev/null 2>&1; then
+            gh release create car-sim-latest --title "ESP32 Car Sim - latest Windows app" --notes "$NOTES" --prerelease --target "$GITHUB_SHA"
+          else
+            gh release edit car-sim-latest --notes "$NOTES"
+          fi
+          gh release upload car-sim-latest tools/car_sim/dist/ESP32-Car-Sim.exe --clobber
