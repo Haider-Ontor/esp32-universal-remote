@@ -19,6 +19,16 @@
 - **Tests:** firmware simulation 59 checks over the frame link (including junk bytes and bad checksums). APK bundle 52 checks (Classic car, terminal, update). Browser 39 checks.
 - The BLE description below still applies to the protocol contents and the browser version.
 
+## Downloads and the first real ESP32 compile (3 Dec 2026)
+- GitHub Actions publishes three releases, each with direct download links (also in the README's Downloads table):
+  - `apk-latest`: ESP32-Car-Remote.apk.
+  - `car-sim-latest`: ESP32-Car-Sim.exe.
+  - `firmware-latest`: every .ino plus `ESP32-Remote-sketches.zip`.
+- **Before publishing, the `firmware` job compiles the sketches** with arduino-cli and the Espressif core (esp32:esp32 **4.0.0**, ESP32 Dev Module, default settings).
+  - BT_App_Car: 1,109,343 bytes = 84 % of the 1.25 MB app partition.
+  - BT_Announce_ID: 82 %.
+  - This is the first compile against the real toolchain; both passed. Partition scheme: the default is fine.
+
 ## Steering by turn radius (3 Dec 2026)
 - **Why:** Haider found the steering far too sensitive. The old arcade mixing (left = throttle + steer × turn%) spins the car in a circle as soon as the stick moves at low throttle.
 - **Now the app mixes:** the stick sets the turn radius. Full stick = the **Turn radius** slider on the main screen (0.10–1.00 m, default 0.50 m, saved on the phone); half stick = twice the radius; centred = straight.
