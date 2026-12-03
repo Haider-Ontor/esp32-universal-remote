@@ -69,9 +69,9 @@ jobs:
           Downloads: Android app https://github.com/Haider-Ontor/esp32-universal-remote/releases/download/apk-latest/ESP32-Car-Remote.apk | Windows simulator https://github.com/Haider-Ontor/esp32-universal-remote/releases/download/car-sim-latest/ESP32-Car-Sim.exe | Car sketch https://github.com/Haider-Ontor/esp32-universal-remote/releases/download/firmware-latest/BT_App_Car.ino | All sketches https://github.com/Haider-Ontor/esp32-universal-remote/releases/download/firmware-latest/ESP32-Remote-sketches.zip
           versionCode: ${{ github.run_number }}"
           if ! gh release view apk-latest >/dev/null 2>&1; then
-            gh release create apk-latest --title "ESP32 Car Remote - latest APK" --notes "$NOTES" --prerelease --target "$GITHUB_SHA"
+            gh release create apk-latest --title "ESP32 Car Remote - latest APK" --notes "$NOTES" --latest --target "$GITHUB_SHA"
           else
-            gh release edit apk-latest --notes "$NOTES"
+            gh release edit apk-latest --notes "$NOTES" --prerelease=false --latest
           fi
           gh release upload apk-latest ESP32-Car-Remote.apk --clobber
 
@@ -124,9 +124,9 @@ jobs:
           Downloads: Android app https://github.com/Haider-Ontor/esp32-universal-remote/releases/download/apk-latest/ESP32-Car-Remote.apk | Windows simulator https://github.com/Haider-Ontor/esp32-universal-remote/releases/download/car-sim-latest/ESP32-Car-Sim.exe | Car sketch https://github.com/Haider-Ontor/esp32-universal-remote/releases/download/firmware-latest/BT_App_Car.ino | All sketches https://github.com/Haider-Ontor/esp32-universal-remote/releases/download/firmware-latest/ESP32-Remote-sketches.zip
           build: ${{ github.run_number }}"
           if ! gh release view car-sim-latest >/dev/null 2>&1; then
-            gh release create car-sim-latest --title "ESP32 Car Sim - latest Windows app" --notes "$NOTES" --prerelease --target "$GITHUB_SHA"
+            gh release create car-sim-latest --title "ESP32 Car Sim - latest Windows app" --notes "$NOTES" --latest=false --target "$GITHUB_SHA"
           else
-            gh release edit car-sim-latest --notes "$NOTES"
+            gh release edit car-sim-latest --notes "$NOTES" --prerelease=false
           fi
           gh release upload car-sim-latest tools/car_sim/dist/ESP32-Car-Sim.exe --clobber
 
@@ -173,8 +173,8 @@ jobs:
           Compiled here for the ESP32 before publishing: $(tr '\n' ';' < sizes.txt)
           Downloads: Android app https://github.com/Haider-Ontor/esp32-universal-remote/releases/download/apk-latest/ESP32-Car-Remote.apk | Windows simulator https://github.com/Haider-Ontor/esp32-universal-remote/releases/download/car-sim-latest/ESP32-Car-Sim.exe | Car sketch https://github.com/Haider-Ontor/esp32-universal-remote/releases/download/firmware-latest/BT_App_Car.ino | All sketches https://github.com/Haider-Ontor/esp32-universal-remote/releases/download/firmware-latest/ESP32-Remote-sketches.zip"
           if ! gh release view firmware-latest >/dev/null 2>&1; then
-            gh release create firmware-latest --title "ESP32 sketches - latest .ino files" --notes "$NOTES" --prerelease --target "$GITHUB_SHA"
+            gh release create firmware-latest --title "ESP32 sketches - latest .ino files" --notes "$NOTES" --latest=false --target "$GITHUB_SHA"
           else
-            gh release edit firmware-latest --notes "$NOTES"
+            gh release edit firmware-latest --notes "$NOTES" --prerelease=false
           fi
           gh release upload firmware-latest out/* --clobber
