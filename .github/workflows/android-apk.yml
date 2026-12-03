@@ -1,6 +1,7 @@
 # Builds the apps and publishes them as releases, ready to download:
 #   apk      - the Android app (APK) for the car       -> release "apk-latest"
 #   car-sim  - the PC race simulator as a Windows .exe -> release "car-sim-latest"
+#   firmware - the Arduino sketches (.ino + a zip), compiled for the ESP32 first -> release "firmware-latest"
 # Runs when the app, the Android project or the simulator changes, or by hand
 # (Actions > Build apps > Run workflow).
 name: Build apps
@@ -11,6 +12,7 @@ on:
       - 'app/**'
       - 'android-app/**'
       - 'tools/car_sim/**'
+      - 'firmware/**'
       - '.github/workflows/android-apk.yml'
   workflow_dispatch:
 
@@ -64,6 +66,7 @@ jobs:
           NOTES="ESP32 Car Remote, build ${{ github.run_number }} from ${GITHUB_SHA::7} (branch ${{ github.ref_name }}).
           On the phone: download ESP32-Car-Remote.apk below, open it, and allow installing from this source when Android asks.
           After that, Settings > App > Check for update in the app installs new builds.
+          Downloads: Android app https://github.com/Haider-Ontor/esp32-universal-remote/releases/download/apk-latest/ESP32-Car-Remote.apk | Windows simulator https://github.com/Haider-Ontor/esp32-universal-remote/releases/download/car-sim-latest/ESP32-Car-Sim.exe | Car sketch https://github.com/Haider-Ontor/esp32-universal-remote/releases/download/firmware-latest/BT_App_Car.ino | All sketches https://github.com/Haider-Ontor/esp32-universal-remote/releases/download/firmware-latest/ESP32-Remote-sketches.zip
           versionCode: ${{ github.run_number }}"
           if ! gh release view apk-latest >/dev/null 2>&1; then
             gh release create apk-latest --title "ESP32 Car Remote - latest APK" --notes "$NOTES" --prerelease --target "$GITHUB_SHA"
@@ -118,6 +121,7 @@ jobs:
           Windows may say it protected your PC (the app is not signed): More info > Run anyway.
           Plug in the ESP32 running firmware/BT_App_Car (close the Arduino Serial Monitor first); press C to pick a port.
           After that, the Update button in the app (or U) installs new builds.
+          Downloads: Android app https://github.com/Haider-Ontor/esp32-universal-remote/releases/download/apk-latest/ESP32-Car-Remote.apk | Windows simulator https://github.com/Haider-Ontor/esp32-universal-remote/releases/download/car-sim-latest/ESP32-Car-Sim.exe | Car sketch https://github.com/Haider-Ontor/esp32-universal-remote/releases/download/firmware-latest/BT_App_Car.ino | All sketches https://github.com/Haider-Ontor/esp32-universal-remote/releases/download/firmware-latest/ESP32-Remote-sketches.zip
           build: ${{ github.run_number }}"
           if ! gh release view car-sim-latest >/dev/null 2>&1; then
             gh release create car-sim-latest --title "ESP32 Car Sim - latest Windows app" --notes "$NOTES" --prerelease --target "$GITHUB_SHA"
@@ -125,3 +129,52 @@ jobs:
             gh release edit car-sim-latest --notes "$NOTES"
           fi
           gh release upload car-sim-latest tools/car_sim/dist/ESP32-Car-Sim.exe --clobber
+
+  firmware:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: arduino/setup-arduino-cli@v2
+
+      - name: Install the ESP32 core (Espressif)
+        run: |
+          URL=https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index --additional-urls "$URL"
+          arduino-cli core install esp32:esp32 --additional-urls "$URL"
+          arduino-cli core list
+
+      - name: Compile the car sketches (Tools > Board > esp32 > ESP32 Dev Module, default settings)
+        run: |
+          : > sizes.txt
+          for s in BT_App_Car BT_Announce_ID; do
+            echo "::group::$s"
+            arduino-cli compile --fqbn esp32:esp32:esp32 --warnings default "firmware/$s" 2>&1 | tee "build-$s.log"
+            code=${PIPESTATUS[0]}
+            echo "::endgroup::"
+            if [ "$code" != 0 ]; then echo "::error::$s does not compile"; exit 1; fi
+            echo "$s: $(grep -m1 'Sketch uses' "build-$s.log")" >> sizes.txt
+          done
+          cat sizes.txt
+
+      - name: Publish on the firmware-latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p out
+          cp firmware/*/*.ino out/
+          zip -r out/ESP32-Remote-sketches.zip firmware
+          NOTES="ESP32 Universal Remote - Arduino sketches, build ${{ github.run_number }} from ${GITHUB_SHA::7} (branch ${{ github.ref_name }}).
+          Download a .ino and open it in the Arduino IDE (it offers to create the sketch folder), or take the zip with every sketch folder.
+          BT_App_Car.ino   - the car for the phone app and the simulator. Board: esp32 > ESP32 Dev Module. No extra library.
+          BT_Announce_ID.ino - Bluetooth visibility test. Board: esp32 > ESP32 Dev Module.
+          BT_Car_Drive_BP32.ino, BT_Gamepad_Select_BP32.ino - X10 gamepad sketches. Board: ESP32 + Bluepad32 Arduino.
+          BLE_Scan_NimBLE.ino - BLE scanner. Board: esp32 > ESP32 Dev Module + NimBLE-Arduino 2.x.
+          Compiled here for the ESP32 before publishing: $(tr '\n' ';' < sizes.txt)
+          Downloads: Android app https://github.com/Haider-Ontor/esp32-universal-remote/releases/download/apk-latest/ESP32-Car-Remote.apk | Windows simulator https://github.com/Haider-Ontor/esp32-universal-remote/releases/download/car-sim-latest/ESP32-Car-Sim.exe | Car sketch https://github.com/Haider-Ontor/esp32-universal-remote/releases/download/firmware-latest/BT_App_Car.ino | All sketches https://github.com/Haider-Ontor/esp32-universal-remote/releases/download/firmware-latest/ESP32-Remote-sketches.zip"
+          if ! gh release view firmware-latest >/dev/null 2>&1; then
+            gh release create firmware-latest --title "ESP32 sketches - latest .ino files" --notes "$NOTES" --prerelease --target "$GITHUB_SHA"
+          else
+            gh release edit firmware-latest --notes "$NOTES"
+          fi
+          gh release upload firmware-latest out/* --clobber

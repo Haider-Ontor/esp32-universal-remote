@@ -4,6 +4,18 @@ One handheld **master remote** built on an ESP32 with physical joysticks. You pi
 
 The project is built one step at a time. **Step 1, a Bluetooth gamepad link, is working:** the ESP32 scans for Bluetooth gamepads, you pick one from the Serial Monitor, and it connects and streams the sticks and buttons. **Step 2 uses that link to drive a two-motor car**, and a **PC app** (Python) shows exactly what the car receives from the pad, isolates each input, and maps and calibrates the controls the car drives with.
 
+
+## Downloads
+
+| What | Direct download | Install |
+|---|---|---|
+| Android app (phone remote) | [ESP32-Car-Remote.apk](https://github.com/Haider-Ontor/esp32-universal-remote/releases/download/apk-latest/ESP32-Car-Remote.apk) | Open it on the phone and allow the install. Later: Settings > App > Update. |
+| Windows race simulator | [ESP32-Car-Sim.exe](https://github.com/Haider-Ontor/esp32-universal-remote/releases/download/car-sim-latest/ESP32-Car-Sim.exe) | Put it on the desktop and double-click. Later: the Update button. |
+| Car sketch (Arduino) | [BT_App_Car.ino](https://github.com/Haider-Ontor/esp32-universal-remote/releases/download/firmware-latest/BT_App_Car.ino) | Open in the Arduino IDE; board esp32 > ESP32 Dev Module. |
+| All sketches | [ESP32-Remote-sketches.zip](https://github.com/Haider-Ontor/esp32-universal-remote/releases/download/firmware-latest/ESP32-Remote-sketches.zip) | Unzip; each folder is one sketch. |
+
+GitHub Actions rebuilds these on every change; the sketches are compiled for the ESP32 before they are published.
+
 ---
 
 ## Contents
