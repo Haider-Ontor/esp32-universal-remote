@@ -330,6 +330,7 @@ Drive the car from an Android phone over Bluetooth (Classic serial; BLE also sup
 
 - **Install:** download **ESP32-Car-Remote.apk** from the [apk-latest release](../../releases/tag/apk-latest) on the phone and open it (allow "Install unknown apps" when asked). GitHub Actions rebuilds it on every change to `app/` or `android-app/`.
 - **Car firmware:** `firmware/BT_App_Car` — board **esp32 > ESP32 Dev Module** (not the Bluepad32 board), no extra library. Pair **ESP32-Car** once in the phone's Bluetooth settings, then Connect in the app.
+- **Steering:** car-style. The stick sets the turn radius (full stick = the **Turn radius** slider, 0.10–1.00 m), so the car follows an arc instead of spinning; with no throttle it does not turn. Hold the ⟲ / ⟳ buttons to rotate on the spot. Wheel spacing and rotate speed are in Settings > Driving.
 - **Also in the app:** a Bluetooth terminal (Classic serial devices, like *Serial Bluetooth Terminal*) and an **Update** button (Settings > App) that installs new builds from the release.
 - **Browser version:** `app/index.html` works in Chrome on Android when served over https (e.g. GitHub Pages); **DEMO** drives a simulated car.
 - Details, protocol and test checklist: [notes/04-phone-app-ble.md](notes/04-phone-app-ble.md). Android project: [android-app/](android-app/README.md).
@@ -342,7 +343,7 @@ Drive the car from an Android phone over Bluetooth (Classic serial; BLE also sup
 - **The race:** a top-down track with cones and boxes, and two cars racing 5 laps (car 2 is a computer driver, W A S D keys, or a second ESP32).
 - **The status panel:** lap times, speed, wheel output, battery, sonar and hits.
 - **Simulated battery and sonar:** each car has a 2S battery (drains with throttle, sags under load, slows the car) and an HC-SR04-style sonar. Car 1's battery and sonar go back to the ESP32, so the **phone app shows them live**.
-- **Windows app (no Python needed):** download **ESP32-Car-Sim.exe** from the [car-sim-latest release](../../releases/tag/car-sim-latest), put it on the desktop and double-click it. It finds the ESP32 by itself (also when plugged in later); **C** switches car 1 between ports and the arrow keys.
+- **Windows app (no Python needed):** download **ESP32-Car-Sim.exe** from the [car-sim-latest release](../../releases/tag/car-sim-latest), put it on the desktop and double-click it. It finds the ESP32 by itself (also when plugged in later); **C** switches car 1 between ports and the arrow keys. The **Update** button at the bottom of the panel (or **U**) installs new builds from the release.
 - **Or from Python:** `pip install pygame pyserial`, close the Arduino Serial Monitor, then `python tools/car_sim/car_sim.py` (`--port COM5` to choose a port, `--no-serial` to drive with the arrow keys).
 - **Needs:** `firmware/BT_App_Car` (serial command `sim 1`, sent by the simulator). Sketches that print `[car] left FWD pwm …` lines, such as `BT_Car_Drive_BP32`, work too, at their slower rate.
 

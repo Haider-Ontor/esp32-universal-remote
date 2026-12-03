@@ -25,7 +25,7 @@ ESP32 side: firmware/BT_App_Car streams "@M,<ms>,<left>,<right>,<flags>" after
 print "[car] left FWD pwm 189   right ..." lines (e.g. BT_Car_Drive_BP32) work too,
 at their slower update rate.
 
-Keys:  R restart   P pause   B recharge batteries   S sonar beams on/off
+Keys:  R restart   P pause   B recharge batteries   S sonar beams on/off   U update (Windows app)
        C  car 1: next serial port / arrow keys     1 / 2 / 3  car 2: computer / W A S D keys / parked
        arrow keys: car 1 when there is no ESP32      Esc: quit
 Plug the ESP32 in at any time: the simulator connects as soon as it appears.
@@ -34,12 +34,16 @@ Windows app: ESP32-Car-Sim.exe from the repo's "car-sim-latest" release runs
 this script without Python (built by .github/workflows/android-apk.yml).
 """
 import argparse
+import json
 import math
+import os
 import random
 import re
+import subprocess
 import sys
 import threading
 import time
+import urllib.request
 from collections import deque
 
 try:
@@ -51,6 +55,9 @@ try:
     import serial.tools.list_ports
 except ImportError:
     serial = None
+
+BUILD = 0  # set by the GitHub build of ESP32-Car-Sim.exe; 0 = running from the .py file
+RELEASE_API = "https://api.github.com/repos/Haider-Ontor/esp32-universal-remote/releases/tags/car-sim-latest"
 
 # ------------------------------------------------------------------ world (cm)
 TRACK_W = 120.0        # track width
@@ -600,6 +607,101 @@ def find_esp_ports():
     return found
 
 
+# =================================================================== update
+class Updater:
+    """In-app update of ESP32-Car-Sim.exe from the repo's car-sim-latest release.
+    A running .exe cannot be overwritten on Windows, but it can be renamed: the new
+    one is downloaded next to it, the running one becomes .old, the new one takes
+    its name and is started; the .old copy is deleted on the next start."""
+
+    def __init__(self):
+        self.exe = sys.executable if getattr(sys, "frozen", False) else None
+        self.state, self.text, self.latest, self.url, self.size = "idle", "", None, None, 0
+        self.button = None  # where the button is on screen
+        if self.exe:
+            threading.Thread(target=self._cleanup, daemon=True).start()
+            self.check()
+
+    def _cleanup(self):
+        old = self.exe + ".old"
+        for _ in range(10):  # the previous version may still be closing
+            if not os.path.exists(old):
+                return
+            try:
+                os.remove(old)
+                return
+            except OSError:
+                time.sleep(1)
+
+    def check(self):
+        if self.exe and self.state not in ("checking", "downloading", "restart"):
+            self.state, self.text = "checking", "Checking for updates..."
+            threading.Thread(target=self._check, daemon=True).start()
+
+    def _check(self):
+        try:
+            req = urllib.request.Request(RELEASE_API, headers={"Accept": "application/vnd.github+json", "User-Agent": "ESP32-Car-Sim"})
+            with urllib.request.urlopen(req, timeout=10) as r:
+                rel = json.load(r)
+            body = rel.get("body") or ""
+            m = re.search(r"build:\s*(\d+)", body) or re.search(r"build (\d+)", body)
+            exe = next((a for a in rel.get("assets", []) if a["name"].lower().endswith(".exe")), None)
+            if not m or not exe:
+                raise ValueError("no app in the release")
+            self.latest, self.url, self.size = int(m[1]), exe["browser_download_url"], exe["size"]
+            if self.latest > BUILD:
+                self.state, self.text = "available", f"Update to build {self.latest} ({self.size / 1e6:.0f} MB)  - U"
+            else:
+                self.state, self.text = "latest", f"Build {BUILD}: up to date"
+        except Exception:
+            self.state, self.text = "error", "Update check failed (internet?) - click to retry"
+
+    def install(self):
+        if self.state == "available":
+            self.state, self.text = "downloading", "Downloading 0%"
+            threading.Thread(target=self._install, daemon=True).start()
+
+    def _install(self):
+        new, old = self.exe + ".new", self.exe + ".old"
+        try:
+            req = urllib.request.Request(self.url, headers={"User-Agent": "ESP32-Car-Sim"})
+            with urllib.request.urlopen(req, timeout=30) as r, open(new, "wb") as f:
+                total, done = int(r.headers.get("Content-Length") or self.size or 0), 0
+                while True:
+                    chunk = r.read(256 * 1024)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    done += len(chunk)
+                    if total:
+                        self.text = f"Downloading {done * 100 // total}%"
+            if total and os.path.getsize(new) != total:
+                raise IOError("download incomplete")
+            if os.path.exists(old):
+                os.remove(old)
+            os.rename(self.exe, old)  # allowed while it runs
+            os.rename(new, self.exe)
+            env = {k: v for k, v in os.environ.items() if not k.startswith("_PYI") and k != "_MEIPASS2"}
+            env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"  # start as a fresh app, not a child of this one
+            subprocess.Popen([self.exe] + sys.argv[1:], env=env, close_fds=True)
+            self.state, self.text = "restart", "Restarting..."
+        except Exception as e:
+            self.state, self.text = "error", f"Update failed: {e}"[:70]
+            try:
+                if os.path.exists(new):
+                    os.remove(new)
+                if not os.path.exists(self.exe) and os.path.exists(old):
+                    os.rename(old, self.exe)  # put the working version back
+            except OSError:
+                pass
+
+    def click(self):
+        if self.state == "available":
+            self.install()
+        elif self.state in ("latest", "error"):
+            self.check()
+
+
 # ===================================================================== race
 class Race:
     def __init__(self, track, obstacles, cars):
@@ -729,7 +831,7 @@ class View:
             self.sprites[key] = surf
         return self.sprites[key]
 
-    def draw(self, race, show_beams, links_text):
+    def draw(self, race, show_beams, links_text, upd=None):
         scr = self.screen
         scr.blit(self.bg, (0, 0))
         for n, car in enumerate(race.cars):
@@ -745,7 +847,7 @@ class View:
             spr = self.car_sprite(car.colour, n + 1)
             img = pygame.transform.rotozoom(spr, -math.degrees(car.h), self.k / 4)
             scr.blit(img, img.get_rect(center=self.p(car.x, car.y)))
-        self.draw_panel(race, links_text)
+        self.draw_panel(race, links_text, upd)
         ax, ay, aw, ah = self.area
         if race.state == "countdown":
             left = 3 - int(race.t)
@@ -783,7 +885,7 @@ class View:
         else:
             pygame.draw.rect(self.screen, colour, (x, y, w * clamp(frac, 0, 1), h), border_radius=4)
 
-    def draw_panel(self, race, links_text):
+    def draw_panel(self, race, links_text, upd=None):
         W, H = self.screen.get_size()
         x0 = self.area[0] + self.area[2] + 10
         pw = W - x0 - 10
@@ -827,7 +929,15 @@ class View:
         for line in links_text:
             self.text(line, (x0, y), self.small, MUTED)
             y += 15
-        help_lines = ["R restart  P pause  B recharge  S beams  C car 1 port", "1/2/3 car 2: computer/WASD/parked  Esc quit"]
+        if upd is not None and upd.exe:  # Windows app: update button
+            r = pygame.Rect(x0, H - 78, pw, 28)
+            hot = upd.state == "available"
+            pygame.draw.rect(self.screen, ACCENT if hot else PANEL2, r, border_radius=8)
+            label = upd.text or f"Build {BUILD}"
+            img = self.font.render(label, True, (8, 20, 32) if hot else MUTED)
+            self.screen.blit(img, img.get_rect(center=r.center))
+            upd.button = r
+        help_lines = ["R restart  P pause  B recharge  S beams  C car 1 port", "1/2/3 car 2: computer/WASD/parked  U update  Esc"]
         for i, h in enumerate(help_lines):
             self.text(h, (x0, H - 40 + i * 16), self.small, MUTED)
 
@@ -906,6 +1016,7 @@ def main():
             links.insert(0, lk)
             cars[0].driver = lk
 
+    upd = Updater()
     clock = pygame.time.Clock()
     show_beams, frame, next_sense, next_send = True, 0, 0.0, 0.0
     running = True
@@ -914,8 +1025,12 @@ def main():
         for ev in pygame.event.get():
             if ev.type == pygame.QUIT:
                 running = False
+            elif ev.type == pygame.MOUSEBUTTONDOWN and ev.button == 1 and upd.button and upd.button.collidepoint(ev.pos):
+                upd.click()
             elif ev.type == pygame.KEYDOWN:
-                if ev.key == pygame.K_ESCAPE:
+                if ev.key == pygame.K_u:
+                    upd.click()
+                elif ev.key == pygame.K_ESCAPE:
                     running = False
                 elif ev.key == pygame.K_r:
                     race.restart()
@@ -954,7 +1069,9 @@ def main():
         for lk in links:
             lines.append(f"{lk.label}: {lk.status if lk.mode is None else lk.mode}")
             lines += ["  " + s for s in list(lk.log)[-3:]]
-        view.draw(race, show_beams, lines)
+        view.draw(race, show_beams, lines, upd)
+        if upd.state == "restart":  # the new version has started
+            running = False
         pygame.display.flip()
         frame += 1
         if args.frames and frame >= args.frames:

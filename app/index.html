@@ -193,6 +193,17 @@
   }
   #termBtn.live { border-color: var(--ok); color: var(--ok); }
 
+  /* turn radius slider + rotate-on-the-spot buttons */
+  .steerRow { display: grid; grid-template-columns: 56px minmax(0, 1fr) 56px; gap: 8px; align-items: center; padding: 4px 8px; }
+  .rotBtn { height: 40px; border-radius: 12px; background: var(--panel2); border: 1px solid var(--line); display: grid; place-items: center; touch-action: none; }
+  .rotBtn svg { width: 22px; height: 22px; }
+  .rotBtn.on { background: rgba(63, 182, 255, .28); border-color: var(--accent); color: var(--accent); }
+  .steerMid { display: flex; flex-direction: column; min-width: 0; }
+  .steerMid .top { display: flex; justify-content: space-between; align-items: baseline; }
+  .steerMid .num { font-weight: 700; }
+  #radius { width: 100%; height: 22px; margin: 0; accent-color: var(--accent2); touch-action: pan-x; }
+  @media (max-height: 380px) and (orientation: landscape) { .rotBtn { height: 34px; } .steerRow { padding: 2px 8px; } }
+
   /* car chooser (Android app): paired Classic devices, or scan for a BLE car */
   #pick { position: fixed; inset: 0; z-index: 13; background: rgba(6, 9, 13, .85); display: grid; place-items: center; padding: 12px; touch-action: pan-y; }
   .pickBox { width: min(520px, 100%); max-height: 100%; overflow-y: auto; }
@@ -320,6 +331,19 @@
       </div>
     </div>
 
+    <div class="card steerRow">
+      <button class="rotBtn" id="rotL" aria-label="Rotate left on the spot (hold)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/></svg>
+      </button>
+      <div class="steerMid">
+        <div class="top"><span class="lbl">Turn radius</span><span class="num" id="radiusVal">-</span></div>
+        <input type="range" id="radius" min="10" max="100" step="5" aria-label="Tightest turn radius">
+      </div>
+      <button class="rotBtn" id="rotR" aria-label="Rotate right on the spot (hold)">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+      </button>
+    </div>
+
     <div class="card" id="telemCard">
       <div class="wheels">
         <div class="wheelCol"><span class="lbl">L</span><div class="wheel" id="wheelL"><div class="fill"></div></div><span class="num" id="wheelLv">-</span></div>
@@ -368,7 +392,6 @@
       <div class="field"><label for="cSpeed">Speed limit</label><output id="oSpeed"></output><input type="range" id="cSpeed" min="10" max="100" step="5"></div>
       <div class="field"><label for="cTrim">Trim (balance)</label><output id="oTrim"></output><input type="range" id="cTrim" min="-30" max="30" step="1">
         <small>Car drifts left on a straight line: move right (+ slows the right wheel). Drifts right: move left.</small></div>
-      <div class="field"><label for="cTurn">Steering strength</label><output id="oTurn"></output><input type="range" id="cTurn" min="20" max="100" step="5"></div>
       <div class="field"><label for="cMinDuty">Motor start PWM</label><output id="oMinDuty"></output><input type="range" id="cMinDuty" min="0" max="200" step="5">
         <small>Lowest PWM that still turns the wheels. Raise it if small stick moves only make the motors hum.</small></div>
       <div class="field"><label for="cRamp">Acceleration ramp</label><output id="oRamp"></output><input type="range" id="cRamp" min="0" max="1000" step="50"></div>
@@ -392,6 +415,9 @@
       <div class="field"><label for="aFloat">Floating sticks (centre where you touch)</label><input type="checkbox" class="toggle" id="aFloat"></div>
       <div class="field"><label for="aHaptics">Vibration feedback</label><input type="checkbox" class="toggle" id="aHaptics"></div>
       <div class="field webOnly"><label for="aWake">Keep screen on while connected</label><input type="checkbox" class="toggle" id="aWake"></div>
+      <div class="field"><label for="aWheel">Wheel spacing (left to right wheel)</label><output id="oWheel"></output><input type="range" id="aWheel" min="8" max="30" step="1">
+        <small>Measure your car: centre of the left tyre to centre of the right tyre. Makes the turn radius true to size.</small></div>
+      <div class="field"><label for="aRot">Rotate-on-the-spot speed</label><output id="oRot"></output><input type="range" id="aRot" min="20" max="100" step="5"></div>
       <div class="field"><label for="aLow">Low battery warning</label><output id="oLow"></output><input type="range" id="aLow" min="5" max="50" step="5"></div>
     </div>
 
@@ -554,6 +580,7 @@ const APP_KEY = 'esp32car.app.v1';
 const APP_DEFAULTS = {
   term: { eol: 'crlf', ts: false, hex: false, echo: true, last: '', macros: ['Hello ESP32', 'i', 'h', '', ''] },
   mode: 'dual', deadzone: 5, expo: 30, floating: true, haptics: true, wakeLock: true, lowBatt: 20,
+  radius: 0.5, wheelCm: 15, rotate: 45,  // tightest turn (m), distance between the wheels (cm), spin speed (%)
   sensors: [
     { name: 'Distance', unit: 'cm', scale: 1, dp: 0 },
     { name: 'Sensor 2', unit: 'mV', scale: 1, dp: 0 },
@@ -661,9 +688,26 @@ function readInputs() {
   return { a: Math.round(a * 1000), b: Math.round(b * 1000) };
 }
 const pct = v => Math.round(Math.abs(v) / 10);
+
+// Car-like steering: the stick sets the turn RADIUS. Full stick = the radius
+// slider (0.10-1.00 m); half stick = twice that radius; centred = straight.
+// With no throttle the car does not turn - the rotate buttons spin it.
+// Inner/outer wheel speeds for radius R and wheel spacing W: v(1 -/+ W/2R).
+function radiusMix(throttle, steer) {  // -1..1 each -> [left, right] -1..1
+  const d = (steer / S.radius) * (S.wheelCm / 100) / 2;
+  const l = throttle + Math.abs(throttle) * d;  // steer right -> nose right, in reverse too
+  const r = throttle - Math.abs(throttle) * d;
+  const m = Math.max(Math.abs(l), Math.abs(r), 1);
+  return [l / m, r / m];
+}
 function showReadouts(a, b) {
   const fb = v => v === 0 ? '0' : (v > 0 ? 'FWD ' : 'REV ') + pct(v) + '%';
-  const lr = v => v === 0 ? '0' : (v > 0 ? 'R ' : 'L ') + pct(v) + '%';
+  const lr = v => {  // steer: the radius the car will drive round
+    if (v === 0) return 'straight';
+    const r = S.radius / Math.abs(v / 1000);
+    return (v > 0 ? 'R ' : 'L ') + (r >= 10 ? '>10' : r.toFixed(2)) + ' m';
+  };
+  if (App.rotDir) { $('#valR').textContent = App.rotDir > 0 ? 'rotate right' : 'rotate left'; return; }
   if (S.mode === 'single') { $('#valR').textContent = `${fb(a)} · ${lr(b)}`; }
   else if (S.mode === 'tank') { $('#valL').textContent = fb(a); $('#valR').textContent = fb(b); }
   else { $('#valL').textContent = fb(a); $('#valR').textContent = lr(b); }
@@ -992,7 +1036,7 @@ function withTimeout(p, ms, what) {
 
 // ============================================================ app
 const App = {
-  link: null, conn: 'idle',  // idle | connecting | on | reconnecting
+  link: null, conn: 'idle', rotDir: 0,  // rotDir: -1 / +1 while a rotate button is held  // idle | connecting | on | reconnecting
   carCfg: null, cfgDirty: false, cfgReading: false, lastCfgRev: null, cfgTimer: null,
   t: null, lastTelemAt: 0, armReq: false, armReqAt: 0, stopUntil: 0, seq: 0, sentAt: new Array(256).fill(0),
   ping: null, lowWarned: false, wasArmed: false, noteUntil: 0, wakeLock: null,
@@ -1086,9 +1130,19 @@ const App = {
     showReadouts(a, b);
     if (this.conn !== 'on' || !this.link) return;
     const t = now();
-    const flags = (this.armReq ? PROTO.F.ARM : 0) | (t < this.stopUntil ? PROTO.F.STOP : 0) | (S.mode === 'tank' ? PROTO.F.TANK : 0);
+    // The app works out both wheel speeds and sends them as a "tank" packet, so
+    // the steering behaves the same whatever the car's own mixing settings are.
+    let l, r;
+    if (this.rotDir) {             // rotate buttons: spin on the spot
+      l = this.rotDir * S.rotate / 100; r = -l;
+    } else if (S.mode === 'tank') {
+      l = a / 1000; r = b / 1000;
+    } else {
+      [l, r] = radiusMix(a / 1000, b / 1000);
+    }
+    const flags = (this.armReq ? PROTO.F.ARM : 0) | (t < this.stopUntil ? PROTO.F.STOP : 0) | PROTO.F.TANK;
     const seq = (this.seq + 1) & 255;
-    if (this.link.sendControl(PROTO.encodeControl(seq, flags, a, b))) {
+    if (this.link.sendControl(PROTO.encodeControl(seq, flags, l * 1000, r * 1000))) {
       this.seq = seq; this.sentAt[seq] = t; this.stats.tx++;
     } else this.stats.skipped++;
   },
@@ -1291,7 +1345,6 @@ function renderLinkStats() {
 const carFields = [
   ['cSpeed', 'oSpeed', 'maxSpeed', v => v + ' %'],
   ['cTrim', 'oTrim', 'trim', v => fmtTrim(v)],
-  ['cTurn', 'oTurn', 'turn', v => v + ' %'],
   ['cMinDuty', 'oMinDuty', 'minDuty', v => v + ' / 255'],
   ['cRamp', 'oRamp', 'rampMs', v => (v ? v + ' ms' : 'off')],
   ['cFailsafe', 'oFailsafe', 'failsafeMs', v => v + ' ms'],
@@ -1315,6 +1368,8 @@ const appFields = [
   ['aDead', 'oDead', 'deadzone', v => v + ' %'],
   ['aExpo', 'oExpo', 'expo', v => v + ' %'],
   ['aLow', 'oLow', 'lowBatt', v => v + ' %'],
+  ['aWheel', 'oWheel', 'wheelCm', v => v + ' cm'],
+  ['aRot', 'oRot', 'rotate', v => v + ' %'],
 ];
 function renderApp() {
   appFields.forEach(([inp, out, key, f]) => { $('#' + inp).value = S[key]; $('#' + out).textContent = f(S[key]); });
@@ -1664,6 +1719,24 @@ function init() {
   Term.init();
   Upd.init();
 
+  // turn radius slider (saved on this phone) and rotate-on-the-spot buttons (hold)
+  const rad = $('#radius');
+  const showRadius = () => { rad.value = Math.round(S.radius * 100); $('#radiusVal').textContent = S.radius.toFixed(2) + ' m'; };
+  rad.addEventListener('input', () => { S.radius = Number(rad.value) / 100; saveApp(); showRadius(); });
+  showRadius();
+  [['#rotL', -1], ['#rotR', 1]].forEach(([sel, dir]) => {
+    const b = $(sel);
+    b.addEventListener('pointerdown', e => {
+      e.preventDefault();
+      try { b.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
+      App.rotDir = dir; b.classList.add('on'); haptic(10);
+    });
+    ['pointerup', 'pointercancel', 'lostpointercapture'].forEach(t => b.addEventListener(t, () => {
+      if (App.rotDir === dir) App.rotDir = 0;
+      b.classList.remove('on');
+    }));
+  });
+
   // full screen + landscape
   $('#fsBtn').addEventListener('click', async () => {
     try {
@@ -1678,7 +1751,7 @@ function init() {
     if (document.hidden) {
       App.armCancel();
       if (App.armReq) { App.armReq = false; App.stopUntil = now() + 400; App.tick(); }
-      stickL.release(); stickR.release();
+      stickL.release(); stickR.release(); App.rotDir = 0;
     } else if (App.conn === 'on') App.requestWake();
   });
 

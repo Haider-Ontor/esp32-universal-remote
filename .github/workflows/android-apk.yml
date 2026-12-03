@@ -86,6 +86,8 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install pygame==2.6.1 pyserial==3.5 pyinstaller
+          # stamp the build number into the app (its Update button compares it with the release)
+          python -c "import re,pathlib; p=pathlib.Path('car_sim.py'); p.write_text(re.sub(r'^BUILD = 0', 'BUILD = ${{ github.run_number }}', p.read_text(encoding='utf-8'), count=1, flags=re.M), encoding='utf-8')"
           pyinstaller --onefile --windowed --name ESP32-Car-Sim --icon car_sim.ico --exclude-module pkg_resources car_sim.py
 
       - name: Start-up test (2 s of race off-screen, saves a picture)
@@ -114,7 +116,9 @@ jobs:
           NOTES="ESP32 Car Sim for Windows, build ${{ github.run_number }} from ${GITHUB_SHA::7} (branch ${{ github.ref_name }}).
           Download ESP32-Car-Sim.exe, put it on the desktop and double-click it. No Python needed.
           Windows may say it protected your PC (the app is not signed): More info > Run anyway.
-          Plug in the ESP32 running firmware/BT_App_Car (close the Arduino Serial Monitor first); press C to pick a port."
+          Plug in the ESP32 running firmware/BT_App_Car (close the Arduino Serial Monitor first); press C to pick a port.
+          After that, the Update button in the app (or U) installs new builds.
+          build: ${{ github.run_number }}"
           if ! gh release view car-sim-latest >/dev/null 2>&1; then
             gh release create car-sim-latest --title "ESP32 Car Sim - latest Windows app" --notes "$NOTES" --prerelease --target "$GITHUB_SHA"
           else

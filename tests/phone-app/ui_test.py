@@ -154,6 +154,33 @@ async def main():
         await lift(page, '#zoneL', 11); await page.wait_for_timeout(300)
         check(await text(page, '#state') == 'ARMED', 'armed again after centring')
 
+        # radius steering: full throttle + full right stick, tightest radius 0.10 m
+        await page.locator('#radius').fill('10'); await page.wait_for_timeout(100)
+        check(await text(page, '#radiusVal') == '0.10 m', 'radius slider shows 0.10 m')
+        await touch(page, '#zoneL', 11, 0, 30, [(0, -200)])
+        await touch(page, '#zoneR', 12, -20, 0, [(200, 0)])
+        await page.wait_for_timeout(900)
+        wl = await text(page, '#wheelLv'); wr = await text(page, '#wheelRv')
+        print("   radius 0.10 m, full throttle + full right:", wl, wr, "|", await text(page, '#valR'))
+        # speed limit is 70 % and trim +2 % from the steps above: outer 70, inner 70 x 0.143 x 0.98 = 10
+        check(wl == '+70%' and wr == '+10%', f'tight arc, inner wheel slow but still forward: {wl} {wr}')
+        check(await text(page, '#valR') == 'R 0.10 m', 'steer readout shows the radius')
+        await page.locator('#radius').fill('100'); await page.wait_for_timeout(700)
+        wr = await text(page, '#wheelRv')
+        check(wr == '+59%', 'radius 1.00 m: gentle arc (70 x 0.86 x 0.98) ' + wr)
+        await lift(page, '#zoneL', 11); await page.wait_for_timeout(600)
+        check(await text(page, '#wheelLv') == '0' and await text(page, '#wheelRv') == '0', 'no throttle -> no turning, even with full steer')
+        await lift(page, '#zoneR', 12)
+        b = await page.locator('#rotR').bounding_box()
+        await page.mouse.move(b['x'] + 20, b['y'] + 20); await page.mouse.down(); await page.wait_for_timeout(700)
+        wl = await text(page, '#wheelLv'); wr = await text(page, '#wheelRv')
+        print("   rotate right held:", wl, wr)
+        check(wl == '+32%' and wr == '-31%', f'rotate right spins on the spot (45 % of 70 %): {wl} {wr}')
+        await page.screenshot(path=f"{OUT}/15_rotate.png")
+        await page.mouse.up(); await page.wait_for_timeout(600)
+        check(await text(page, '#wheelLv') == '0', 'rotation stops on release')
+        await page.locator('#radius').fill('50')
+
         # STOP
         await page.click('#stopBtn'); await page.wait_for_timeout(400)
         check(await text(page, '#state') == 'DISARMED', 'STOP disarms')
@@ -162,8 +189,8 @@ async def main():
         # settings sheet
         await page.click('#setBtn'); await page.wait_for_timeout(300)
         await page.screenshot(path=f"{OUT}/4_settings.png")
-        await page.locator('#cTurn').fill('50'); await page.wait_for_timeout(400)
-        check(await page.evaluate("App.link.car.cfg.turn") == 50, 'turn slider -> car')
+        await page.locator('#cMinDuty').fill('120'); await page.wait_for_timeout(400)
+        check(await page.evaluate("App.link.car.cfg.minDuty") == 120, 'PWM slider -> car')
         await page.click('#modeSeg button[data-mode="tank"]'); await page.wait_for_timeout(100)
         await page.click('#closeSheet'); await page.wait_for_timeout(300)
         check(await text(page, '#labelL') == 'LEFT WHEEL', 'tank labels: ' + await text(page, '#labelL'))
@@ -172,7 +199,7 @@ async def main():
         await page.screenshot(path=f"{OUT}/6_single.png")
         await page.evaluate("S.mode='dual'; saveApp(); applyMode()")
         await page.click('#setBtn'); await page.click('#cReset'); await page.click('#cReset'); await page.wait_for_timeout(500)
-        check(await page.evaluate("App.link.car.cfg.turn") == 70 and await page.evaluate("App.carCfg.turn") == 70, 'reset car settings')
+        check(await page.evaluate("App.link.car.cfg.minDuty") == 90 and await page.evaluate("App.carCfg.minDuty") == 90, 'reset car settings')
         await page.click('#closeSheet')
 
         await page.set_viewport_size({"width": 412, "height": 915})

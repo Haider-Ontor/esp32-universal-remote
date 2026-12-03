@@ -19,6 +19,15 @@
 - **Tests:** firmware simulation 59 checks over the frame link (including junk bytes and bad checksums). APK bundle 52 checks (Classic car, terminal, update). Browser 39 checks.
 - The BLE description below still applies to the protocol contents and the browser version.
 
+## Steering by turn radius (3 Dec 2026)
+- **Why:** Haider found the steering far too sensitive. The old arcade mixing (left = throttle + steer × turn%) spins the car in a circle as soon as the stick moves at low throttle.
+- **Now the app mixes:** the stick sets the turn radius. Full stick = the **Turn radius** slider on the main screen (0.10–1.00 m, default 0.50 m, saved on the phone); half stick = twice the radius; centred = straight.
+  - Wheels: `v·(1 ± d)` with `d = (steer / R) · W / 2`, where W = **wheel spacing** (Settings > Driving, default 15 cm), then normalised.
+  - No throttle → no turning. Steer right always turns the nose right, in reverse too.
+- **Rotate on the spot:** hold the ⟲ / ⟳ buttons (speed: Settings > Driving, default 45 %).
+- **No re-flash needed:** the app sends the two wheel speeds as TANK packets, so the car's speed limit, trim, ramp and safety still apply, but its own mixing and "steering strength" are no longer used (that setting is removed from the app).
+- **Checked in the browser test:** at 0.10 m the inner wheel runs at 0.143× the outer (70 % / 10 % with the speed limit at 70 %); at 1.00 m, 0.86×; full steer with no throttle = no movement; rotate = +32 / −31 %.
+
 ## PC race simulator (3 Dec 2026)
 - `tools/car_sim/car_sim.py` (pygame + pyserial) drives a virtual car from the ESP32's wheel output over USB.
   - It runs a top-down track with obstacles and a second car: computer driver (default), W A S D keys, or a second ESP32 with `--port2`.
@@ -26,6 +35,7 @@
 - **Windows app:** GitHub Actions (job `car-sim` in `.github/workflows/android-apk.yml`) packs it with PyInstaller into `ESP32-Car-Sim.exe` (one file, no Python needed) and runs a 2 s start-up test on Windows. It publishes the file on the `car-sim-latest` release; download it to the desktop and double-click.
   - PyInstaller needs `--exclude-module pkg_resources`, otherwise the app crashes at start (a pkg_resources runtime hook).
   - The app finds the ESP32 when it's plugged in later; **C** switches car 1 between ports and the arrow keys.
+  - **Update button** (or U): it reads `build: N` from the release notes, compares it with the `BUILD` stamped into the .exe at build time, downloads the new .exe, renames the running one to `.old` (Windows allows this), puts the new one in place and restarts. The next start deletes `.old`. The restart uses `PYINSTALLER_RESET_ENVIRONMENT=1` so it starts fresh.
 - **Serial link** (added to `BT_App_Car`; serial command `s` / `sim 1` / `sim 0`):
   - Car → PC: `@M,<ms>,<left>,<right>,<flags>` every 20 ms (wheels −1000..1000; flags 1 armed, 2 failsafe, 4 braking, 8 phone connected, 16 centre sticks).
   - PC → car: `@B,<mV>` and `@D,<cm>` replace the battery reading and sensor slot 1 while they keep arriving (2 s timeout), so the phone app shows the simulated values.
