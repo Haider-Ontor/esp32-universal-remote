@@ -38,7 +38,7 @@
        so 1. stops the car.
 
   Wiring  L298N -> ESP32 DevKit V1 (same as step 2)
-    ENA 32  IN1 33  IN2 25  (left motor)    ENB 13  IN3 26  IN4 27  (right motor)
+    ENA 32  IN1 33  IN2 25  (left motor)    ENB 13  IN3 27  IN4 26  (right motor)
     LED 2: slow blink = waiting for the phone, off = connected, on = armed,
            fast blink = failsafe.
   Battery voltage (optional, for the battery % in the app)
@@ -93,8 +93,8 @@ static const uint32_t TELEMETRY_MS = 100;       // status to the app, 10 times a
 // --------------------------------------------------------------- car settings
 // L298N pins. Left motor = ENA / IN1 / IN2, right motor = ENB / IN3 / IN4.
 static const uint8_t  PIN_ENA = 32, PIN_IN1 = 33, PIN_IN2 = 25;
-static const uint8_t  PIN_ENB = 13, PIN_IN3 = 26, PIN_IN4 = 27;
-static const uint8_t  PIN_LED = 2;
+static const uint8_t  PIN_ENB = 13, PIN_IN3 = 27, PIN_IN4 = 26;  // as wired on the car (checked 3 Dec 2026)
+static const uint8_t  PIN_LED = 2;              // on-board LED: on = armed
 
 static const uint32_t PWM_FREQ_HZ       = 1000;  // the L298N works best at low PWM frequencies
 static const uint8_t  PWM_BITS          = 8;     // duty 0..255
