@@ -17,6 +17,7 @@ The project is built one step at a time. **Step 1, a Bluetooth gamepad link, is 
 - [Driving a car (step 2)](#driving-a-car-step-2)
 - [Controller mapper app (PC)](#controller-mapper-app-pc)
 - [Phone app (step 2c)](#phone-app-step-2c)
+- [Race simulator (PC)](#race-simulator-pc)
 - [How it works](#how-it-works)
 - [Troubleshooting](#troubleshooting)
 - [Acknowledgements](#acknowledgements)
@@ -332,6 +333,17 @@ Drive the car from an Android phone over Bluetooth (Classic serial; BLE also sup
 - **Also in the app:** a Bluetooth terminal (Classic serial devices, like *Serial Bluetooth Terminal*) and an **Update** button (Settings > App) that installs new builds from the release.
 - **Browser version:** `app/index.html` works in Chrome on Android when served over https (e.g. GitHub Pages); **DEMO** drives a simulated car.
 - Details, protocol and test checklist: [notes/04-phone-app-ble.md](notes/04-phone-app-ble.md). Android project: [android-app/](android-app/README.md).
+
+---
+
+## Race simulator (PC)
+
+`tools/car_sim/car_sim.py` (Python, pygame). It drives a virtual car with the ESP32's real wheel output: phone app → Bluetooth → ESP32 → USB → simulator.
+- **The race:** a top-down track with cones and boxes, and two cars racing 5 laps (car 2 is a computer driver, W A S D keys, or a second ESP32).
+- **The status panel:** lap times, speed, wheel output, battery, sonar and hits.
+- **Simulated battery and sonar:** each car has a 2S battery (drains with throttle, sags under load, slows the car) and an HC-SR04-style sonar. Car 1's battery and sonar go back to the ESP32, so the **phone app shows them live**.
+- **Run:** `pip install pygame pyserial`, close the Arduino Serial Monitor, then `python tools/car_sim/car_sim.py` (it finds the ESP32's port; `--port COM5` to choose, `--no-serial` to drive with the arrow keys).
+- **Needs:** `firmware/BT_App_Car` (serial command `sim 1`, sent by the simulator). Sketches that print `[car] left FWD pwm …` lines, such as `BT_Car_Drive_BP32`, work too, at their slower rate.
 
 ---
 

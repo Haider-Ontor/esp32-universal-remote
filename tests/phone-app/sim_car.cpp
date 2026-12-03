@@ -281,6 +281,31 @@ int main() {
   CHECK(Serial.log.find("Phone connected over Classic Bluetooth") != std::string::npos, "status shows the link");
   CHECK(Serial.log.find("Battery: not wired") != std::string::npos, "status shows battery");
 
+  printf("== PC simulator link\n");
+  auto say = [](const char* text) { for (const char* p = text; *p; p++) Serial.in.push_back(*p); };
+  Serial.log.clear();
+  say("sim 1\n");
+  run(60, &js_ctrl_idle);
+  CHECK(Serial.log.find("[sim] stream ON") != std::string::npos && Serial.log.find("@M,") != std::string::npos, "stream on");
+  run(60, &js_ctrl_idle); armCleanly();
+  run(600, &js_ctrl_fwd_right);
+  {
+    const size_t at = Serial.log.rfind("@M,");
+    long ms = 0, l = 0, r = 0; unsigned f = 0;
+    sscanf(Serial.log.c_str() + at, "@M,%ld,%ld,%ld,%u", &ms, &l, &r, &f);
+    CHECK(l == 600 && r == -90 && (f & 1) && (f & 8), "stream line: left %ld right %ld flags %u (want 600 -90, armed+phone)", l, r, f);
+  }
+  say("@B,7400\n"); say("@D,42\n");
+  run(300, &js_ctrl_fwd_right);
+  t = lastTelem();
+  CHECK((t[4] | (t[5] << 8)) == 7400 && t[6] == 23 && s16(t, 13) == 42, "simulated battery %u mV %u %%, sonar %d cm reach the app",
+        (unsigned)(t[4] | (t[5] << 8)), t[6], s16(t, 13));
+  run(2300, &js_ctrl_fwd_right);
+  t = lastTelem();
+  CHECK(t[6] == 255 && s16(t, 13) == SENSOR_NONE, "simulated values expire after 2 s");
+  say("sim 0\n"); run(30, &js_ctrl_idle); Serial.log.clear(); run(100, &js_ctrl_idle);
+  CHECK(Serial.log.find("@M,") == std::string::npos, "stream off");
+
   fclose(g_telemDump);
   printf("\n%d passed, %d failed\n", g_pass, g_fail);
   return g_fail ? 1 : 0;

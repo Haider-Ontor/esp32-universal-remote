@@ -19,6 +19,20 @@
 - **Tests:** firmware simulation 59 checks over the frame link (including junk bytes and bad checksums). APK bundle 52 checks (Classic car, terminal, update). Browser 39 checks.
 - The BLE description below still applies to the protocol contents and the browser version.
 
+## PC race simulator (3 Dec 2026)
+- `tools/car_sim/car_sim.py` (pygame + pyserial) drives a virtual car from the ESP32's wheel output over USB.
+  - It runs a top-down track with obstacles and a second car: computer driver (default), W A S D keys, or a second ESP32 with `--port2`.
+  - Each car has a simulated 2S battery and an HC-SR04-style sonar.
+- **Serial link** (added to `BT_App_Car`; serial command `s` / `sim 1` / `sim 0`):
+  - Car → PC: `@M,<ms>,<left>,<right>,<flags>` every 20 ms (wheels −1000..1000; flags 1 armed, 2 failsafe, 4 braking, 8 phone connected, 16 centre sticks).
+  - PC → car: `@B,<mV>` and `@D,<cm>` replace the battery reading and sensor slot 1 while they keep arriving (2 s timeout), so the phone app shows the simulated values.
+  - The simulator opens the port without resetting the ESP32 (DTR/RTS off).
+  - It falls back to parsing `[car] left FWD pwm …` lines for other sketches.
+- **Checked:**
+  - Firmware simulation: 64 checks, including the stream and the injected battery (7.4 V → 23 %) and sonar (42 cm) reaching the app's telemetry.
+  - Headless race: track bends ≥ 69 cm radius; two computer cars lap the 34 m track in about 31–34 s and slow as their batteries sag.
+  - A stand-in ESP32 on a virtual serial port drove car 1 (shown as ARMED, 50 updates/s) and received battery and sonar lines 10 times a second.
+
 **Files**
 - `firmware/BT_App_Car/BT_App_Car.ino`: the car side.
   - Board: **Tools > Board > esp32 > ESP32 Dev Module** (Espressif package), *not* the Bluepad32 board.

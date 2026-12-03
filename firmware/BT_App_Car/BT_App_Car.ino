@@ -47,6 +47,16 @@
   Sensors (optional): see "sensors" below. Unused slots show "-" in the app.
 
   Serial commands:  i status   c car settings   t motor test   r reset settings   h help
+                    s  stream for the PC race simulator (tools/car_sim) on/off
+
+  PC simulator link (USB serial, used by tools/car_sim/car_sim.py)
+    PC -> car: "sim 1" / "sim 0"  stream on / off
+               "@B,<mV>"          simulated battery voltage (shown in the app)
+               "@D,<cm>"          simulated sonar distance, -1 = nothing (sensor slot 1)
+    car -> PC: "@M,<ms>,<left>,<right>,<flags>" every 20 ms, wheels -1000..1000,
+               flags: 1 armed, 2 failsafe, 4 braking, 8 phone connected, 16 centre sticks
+    Simulated values are used while they keep arriving (2 s timeout), then the
+    real battery divider and sensors take over again.
 
   Bluetooth protocol: the app's packets, each sent as a frame
     [type] [payload length] [payload ...] [XOR of all the bytes before it]
@@ -246,6 +256,9 @@ static uint32_t      g_printedDutyL = 0, g_printedDutyR = 0;
 static int8_t        g_printedDirL = 0, g_printedDirR = 0;
 static uint32_t      g_lastLedMs = 0;
 static bool          g_ledOn = false;
+static bool          g_simStream = false;  // PC simulator: stream wheel output on Serial
+static uint32_t      g_simOutMs = 0, g_simBattMs = 0, g_simSonarMs = 0;
+static int           g_simBattMv = 0, g_simSonarCm = -1;
 
 static BluetoothSerial SerialBT;
 static Preferences     g_prefs;
@@ -698,6 +711,12 @@ static void updateBattery() {
   const uint32_t now = millis();
   if (now - g_lastBattMs < 100) return;
   g_lastBattMs = now;
+  if (g_simBattMs && now - g_simBattMs < 2000) {  // simulated battery from tools/car_sim
+    g_battFiltV = (float)g_simBattMv / 1000.0f;
+    g_battMv = (uint16_t)clampInt(g_simBattMv, 0, 65535);
+    g_battPct = liionPercent(g_battFiltV / (float)BATT_CELLS);
+    return;
+  }
   if (PIN_BATTERY < 0) {
     g_battMv = 0;
     g_battPct = 255;
@@ -763,6 +782,9 @@ static void readSensors() {
   // slots 2 and 3: analog inputs (mV)
   g_sensor[1] = PIN_SENSOR2 >= 0 ? (int16_t)analogReadMilliVolts(PIN_SENSOR2) : SENSOR_NONE;
   g_sensor[2] = PIN_SENSOR3 >= 0 ? (int16_t)analogReadMilliVolts(PIN_SENSOR3) : SENSOR_NONE;
+  if (g_simSonarMs && now - g_simSonarMs < 2000) {  // simulated sonar from tools/car_sim
+    g_sensor[0] = (g_simSonarCm >= 0 && g_simSonarCm <= 400) ? (int16_t)g_simSonarCm : SENSOR_NONE;
+  }
 }
 
 // ----------------------------------------------------------------- telemetry
@@ -953,6 +975,30 @@ static void printStatus() {
   printConfig();
 }
 
+// ------------------------------------------------------- PC simulator link
+static void simStreamOut() {  // "@M,<ms>,<left>,<right>,<flags>" every 20 ms while streaming
+  const uint32_t now = millis();
+  if (!g_simStream || now - g_simOutMs < 20) return;
+  g_simOutMs = now;
+  uint8_t f = 0;
+  if (g_armed) f |= 1;
+  if (g_failsafe) f |= 2;
+  if (g_left.dir == 2 || g_right.dir == 2) f |= 4;
+  if (g_linkUp) f |= 8;
+  if (g_armed && g_needNeutral) f |= 16;
+  Serial.printf("@M,%lu,%ld,%ld,%u\n", (unsigned long)now, lroundf(g_left.current * 1000.0f),
+                lroundf(g_right.current * 1000.0f), (unsigned)f);
+}
+
+static void simInput(const char* line) {  // "@B,7400" battery mV, "@D,42" sonar cm
+  if (strlen(line) < 4 || line[2] != ',') return;
+  const int v = atoi(line + 3);
+  switch (toupper((unsigned char)line[1])) {
+    case 'B': g_simBattMv = v;  g_simBattMs = millis() | 1;  break;
+    case 'D': g_simSonarCm = v; g_simSonarMs = millis() | 1; break;
+  }
+}
+
 static void printHelp() {
   Serial.println();
   Serial.println("Commands:");
@@ -960,6 +1006,7 @@ static void printHelp() {
   Serial.println("  c   car settings (change them in the app)");
   Serial.println("  t   motor test, wheel by wheel (wheels off the ground!)");
   Serial.println("  r   reset the car settings to the defaults");
+  Serial.println("  s   stream for the PC race simulator on/off (sim 1 / sim 0)");
   Serial.println("  h   this help");
 }
 
@@ -992,6 +1039,17 @@ static void handleCommand(char* line) {
       g_cfgResetRequest = true;
       g_cfgIncomingFresh = true;
       portEXIT_CRITICAL(&g_mux);
+      break;
+    case 's': {  // "s" toggles, "sim 1" / "sim 0" set
+      const char* a = line + 1;
+      while (*a && !isdigit((unsigned char)*a)) a++;
+      const bool on = *a ? (*a == '1') : !g_simStream;
+      if (on != g_simStream) Serial.printf("[sim] stream %s\n", on ? "ON (tools/car_sim)" : "off");
+      g_simStream = on;
+      break;
+    }
+    case '@':
+      simInput(line);
       break;
     case 'h':
     case '?':
@@ -1058,6 +1116,7 @@ void loop() {
     sendTelemetry();
   }
   saveConfigIfDue();
+  simStreamOut();
   updateLed();
   delay(1);  // let the idle task run (keeps the task watchdog happy)
 }
