@@ -1,11 +1,28 @@
-# Step 2c — Drive the car from a phone app over BLE (browser + Android APK)
+# Step 2c — Drive the car from a phone app (Android APK + browser)
 
 **Branch of step 2:** the same car (ESP32 DevKit V1, L298N, two motors, tank steering, same pins), controlled from a phone app instead of the EasySMX X10.
 
+## Update 3 Dec 2026: the car now uses Classic Bluetooth serial
+- The BLE car ("ESP32-Car") never showed up on Haider's phone, while Classic Bluetooth (`firmware/BT_Announce_ID`, the app's terminal) worked. So the car sketch was moved to **Classic Bluetooth serial (SPP)** and renamed `firmware/BT_App_Car` (it was `BLE_App_Car_NimBLE`).
+- **Same control logic, safety, settings and telemetry.** Each BLE packet is now sent as a frame on the serial link: `[type][payload length][payload][XOR of the bytes before]`.
+  - `A5` control: phone → car, 7 bytes.
+  - `5A` telemetry: car → phone, 19 bytes.
+  - `C5` settings write: phone → car, 8 bytes.
+  - `C6` settings read: phone → car; the car answers with `C7` (8 bytes).
+  - A bad byte or checksum is skipped and both sides resynchronise.
+- **Use:** pair **ESP32-Car** once in the phone's Bluetooth settings. In the app, **Connect** lists the paired devices (the car first); BLE scanning is still an option there.
+- **Differences from BLE:**
+  - No RSSI: Signal shows "-".
+  - Classic Bluetooth only drops a lost link after about 20 s, so the 300 ms / 2 s data watchdog is what stops the car.
+  - The terminal and the car share the one Classic connection: one at a time.
+  - The browser version can only use BLE.
+- **Tests:** firmware simulation 59 checks over the frame link (including junk bytes and bad checksums). APK bundle 52 checks (Classic car, terminal, update). Browser 39 checks.
+- The BLE description below still applies to the protocol contents and the browser version.
+
 **Files**
-- `firmware/BLE_App_Car_NimBLE/BLE_App_Car_NimBLE.ino`: the car side.
+- `firmware/BT_App_Car/BT_App_Car.ino`: the car side.
   - Board: **Tools > Board > esp32 > ESP32 Dev Module** (Espressif package), *not* the Bluepad32 board.
-  - Library: **NimBLE-Arduino 2.x** (the same library as `BLE_Scan_NimBLE`).
+  - No extra library: BluetoothSerial comes with the ESP32 core.
 - `app/index.html`: the phone app. It's one file with no build step.
 
 **Status (2 Dec 2026):** checked on a PC, **not yet on the car or the phone**.

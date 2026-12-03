@@ -21,7 +21,7 @@ ok(P.REASONS[t.reason] === 'car just started', 'reason text');
 
 t = dec('armed_full_fwd');
 ok(t.armed && !t.failsafe && t.left === 60 && t.right === 60, 'armed, wheels 60/60');
-ok(t.rssi === -58 && t.rxRate >= 48 && t.maxSpeed === 60 && t.trim === 0, 'rssi / rate / speed / trim');
+ok(t.rssi === null && t.rxRate >= 48 && t.maxSpeed === 60 && t.trim === 0, 'rssi / rate / speed / trim');
 ok(t.pct === 77 && Math.abs(t.mv - 8061) <= 10 && !t.noBattery, `battery ${t.mv} mV ${t.pct}%`);
 ok(t.sensors.every(s => s === null), 'unused sensors decode as null');
 

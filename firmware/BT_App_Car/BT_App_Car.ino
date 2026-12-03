@@ -1,22 +1,21 @@
 /*
-  BLE_App_Car_NimBLE.ino  -  ESP32 Universal Remote, step 2c: drive the car from a phone app
-  -----------------------------------------------------------------------------------------
-  Same two-motor car as step 2 (L298N, tank steering, same pins), but the
-  controller is a phone. The ESP32 is a Bluetooth Low Energy peripheral called
-  "ESP32-Car"; the app (app/index.html, opened in Chrome on Android) connects
-  to it. The app sends analog joystick values 50 times a second and shows the
-  car's status 10 times a second: armed / failsafe, battery, signal strength,
-  latency, wheel output and up to three sensor readings. Speed limit, trim
-  (balance) and the other car settings are changed from the app and saved in
-  the ESP32's flash.
+  BT_App_Car.ino  -  ESP32 Universal Remote, step 2c: drive the car from the phone app
+  -----------------------------------------------------------------------------------
+  Same two-motor car as step 2 (L298N, tank steering, same pins), driven from
+  the phone app (ESP32 Car Remote APK) over Classic Bluetooth serial (SPP) -
+  the same kind of link as the app's terminal. The app sends analog joystick
+  values 50 times a second and shows the car's status 10 times a second:
+  armed / failsafe, battery, latency, wheel output and up to three sensor
+  readings. Speed limit, trim (balance) and the other car settings are changed
+  from the app and saved in the ESP32's flash.
 
   Board  : Tools > Board > esp32 > "ESP32 Dev Module"   (Espressif package)
-           NOT "ESP32 + Bluepad32 Arduino": that board owns the radio for the
-           X10 sketches. Going between the gamepad car (step 2) and the app
-           car (this sketch) means flashing the other sketch.
-  Library: NimBLE-Arduino by h2zero, version 2.x (Library Manager) - the
-           same library as BLE_Scan_NimBLE.
+           Original ESP32 only (it has Classic Bluetooth). NOT the Bluepad32 board.
+  Library: none extra - BluetoothSerial and Preferences come with the ESP32 core
   Serial : 115200 baud. Optional: the car runs without a PC.
+
+  First time: phone Settings > Bluetooth > Pair new device > "ESP32-Car".
+  Then in the app: Connect > ESP32-Car. Pairing once is enough.
 
   Driving (in the app)
     Hold ARM for 0.5 s to arm (sticks centred). Tap it again to disarm.
@@ -26,17 +25,17 @@
           + slows the right wheel, - slows the left wheel. Saved on the car.
 
   Safety (any one of these stops the car)
-    1. BLE link-loss timeout of 1 s, asked of the phone when it connects.
-    2. Data watchdog. The app sends 50 packets/s even when the sticks are
+    1. Data watchdog. The app sends 50 packets/s even when the sticks are
        still. None for FAILSAFE (300 ms default, app setting) -> brake, then
        hold at 0; driving resumes only after the sticks are centred.
-       None for 2 s -> disarm.
-    3. Phone disconnects -> motors cut at once on the BLE task, then disarm.
-    4. Motor watchdog timer: loop() stalls for 0.3 s -> motors cut.
-    5. Disarmed at boot and on every connect. Arming needs a fresh ARM press
+       None for 2 s -> disarm. (This also covers a phone that walks out of
+       range: Classic Bluetooth itself only gives up on a link after ~20 s.)
+    2. Phone disconnects -> motors cut at once, then brake and disarm.
+    3. Motor watchdog timer: loop() stalls for 0.3 s -> motors cut.
+    4. Disarmed at boot and on every connect. Arming needs a fresh ARM press
        with both sticks centred. Changing a motor direction in the settings
        disarms. Leaving the app (screen off, another app) stops the packets,
-       so 2. stops the car.
+       so 1. stops the car.
 
   Wiring  L298N -> ESP32 DevKit V1 (same as step 2)
     ENA 32  IN1 33  IN2 25  (left motor)    ENB 13  IN3 26  IN4 27  (right motor)
@@ -49,43 +48,37 @@
 
   Serial commands:  i status   c car settings   t motor test   r reset settings   h help
 
-  Bluetooth protocol (little-endian), service UUID_SERVICE below
-    CONTROL   phone -> car   write without response   8 bytes   ~50 Hz
-      [0] 0xA5   [1] sequence   [2] flags   [3..4] int16 A   [5..6] int16 B   [7] aux (spare)
-      flags: bit0 ARM switch, bit1 STOP, bit2 TANK
-      A, B are -1000..1000. Normal: A = throttle (+ forward), B = steer (+ right).
-                            Tank:   A = left wheel, B = right wheel.
-    TELEMETRY car -> phone   notify   20 bytes   10 Hz      (layout: sendTelemetry())
-    CONFIG    read / write   8 bytes, saved in flash        (layout: configToBytes())
+  Bluetooth protocol: the app's packets, each sent as a frame
+    [type] [payload length] [payload ...] [XOR of all the bytes before it]
+    0xA5 control    phone -> car   7 bytes: seq, flags, int16 A, int16 B, aux   ~50 Hz
+         flags: bit0 ARM switch, bit1 STOP, bit2 TANK.  A, B: -1000..1000
+         Normal: A = throttle (+ forward), B = steer (+ right). Tank: A = left, B = right.
+    0x5A telemetry  car -> phone  19 bytes (layout: sendTelemetry())             10 Hz
+    0xC5 settings   phone -> car   8 bytes (layout: configToBytes()); first byte 0xFE = reset
+    0xC6 read settings  phone -> car, no payload; the car answers with
+    0xC7 settings   car -> phone   8 bytes
 */
 
-#include <NimBLEDevice.h>
+#include <BluetoothSerial.h>
 #include <Preferences.h>
 #include <esp_arduino_version.h>
+#include <esp_mac.h>
 #include <esp_timer.h>
 #include <math.h>
 #include <string.h>
 #include <ctype.h>
 
-// Stop the build on the Bluepad32 board package instead of crash-looping at boot.
-#if defined(CONFIG_BLUEPAD32_PLATFORM_CUSTOM) || defined(CONFIG_BLUEPAD32_PLATFORM_ARDUINO) || defined(CONFIG_BT_CONTROLLER_ONLY)
-#error "This is the phone-app car sketch (NimBLE). Select Tools > Board > esp32 > ESP32 Dev Module, not the Bluepad32 board."
+// Stop the build on a board that cannot run this sketch, with a clear message.
+#if defined(CONFIG_BLUEPAD32_PLATFORM_CUSTOM) || defined(CONFIG_BLUEPAD32_PLATFORM_ARDUINO)
+#error "Select Tools > Board > esp32 > ESP32 Dev Module. The Bluepad32 board owns the Bluetooth radio."
+#endif
+#if !defined(CONFIG_BT_ENABLED) || !defined(CONFIG_BLUEDROID_ENABLED)
+#error "Classic Bluetooth is not available. Use an original ESP32 (DevKit V1) with Tools > Board > esp32 > ESP32 Dev Module."
 #endif
 
 // ------------------------------------------------------------------ Bluetooth
-static const char* DEVICE_NAME = "ESP32-Car";  // full name, shown in the app's Connect list
-static const char* SHORT_NAME  = "ESP32-C";    // fits in the main advert beside the 128-bit service UUID
-#define UUID_SERVICE   "7e1a0001-3c5d-4b8e-9f21-6a4c2d8e1b70"
-#define UUID_CONTROL   "7e1a0002-3c5d-4b8e-9f21-6a4c2d8e1b70"
-#define UUID_TELEMETRY "7e1a0003-3c5d-4b8e-9f21-6a4c2d8e1b70"
-#define UUID_CONFIG    "7e1a0004-3c5d-4b8e-9f21-6a4c2d8e1b70"
-
-static const uint16_t CONN_INTERVAL_MIN = 6;    // 7.5 ms (units of 1.25 ms), asked of the phone
-static const uint16_t CONN_INTERVAL_MAX = 12;   // 15 ms
-static const uint16_t CONN_TIMEOUT_10MS = 100;  // 1 s: the link counts as lost after this
-static const uint32_t TELEMETRY_MS      = 100;  // status to the app, 10 times a second
-static const uint16_t ADV_INTERVAL_MIN  = 32;   // advertise every 20-40 ms (units of 0.625 ms):
-static const uint16_t ADV_INTERVAL_MAX  = 64;   //   phones find the car within a second
+static const char* DEVICE_NAME  = "ESP32-Car";  // pair this name in the phone's Bluetooth settings
+static const uint32_t TELEMETRY_MS = 100;       // status to the app, 10 times a second
 
 // --------------------------------------------------------------- car settings
 // L298N pins. Left motor = ENA / IN1 / IN2, right motor = ENB / IN3 / IN4.
@@ -143,7 +136,13 @@ static const int PIN_SENSOR3 = -1;  // slot 3: analog input in mV
 static const uint8_t CTRL_MAGIC  = 0xA5;
 static const uint8_t TELEM_MAGIC = 0x5A;
 static const uint8_t CFG_VERSION = 1;
-static const uint8_t CFG_RESET   = 0xFE;  // a 1-byte CONFIG write of 0xFE restores the defaults
+static const uint8_t CFG_RESET   = 0xFE;  // settings frame starting with 0xFE restores the defaults
+
+static const uint8_t FRAME_CONTROL   = 0xA5;  // frame types (see the protocol notes at the top)
+static const uint8_t FRAME_TELEMETRY = 0x5A;
+static const uint8_t FRAME_CFG_WRITE = 0xC5;
+static const uint8_t FRAME_CFG_READ  = 0xC6;
+static const uint8_t FRAME_CFG_VALUE = 0xC7;
 
 static const uint8_t CTRL_ARM  = 0x01;
 static const uint8_t CTRL_STOP = 0x02;
@@ -200,7 +199,7 @@ static CarMotor  g_right = {PIN_ENB, PIN_IN3, PIN_IN4, 1, CFG_INVERT_RIGHT, 0.0f
 
 static portMUX_TYPE g_mux = portMUX_INITIALIZER_UNLOCKED;
 
-// written on the BLE task, read in loop()
+// link state and the latest packet from the phone
 static ControlPacket     g_rxPacket;
 static volatile bool     g_rxFresh          = false;
 static volatile uint32_t g_rxCount          = 0;
@@ -209,14 +208,9 @@ static CarConfig         g_cfgIncoming;
 static volatile bool     g_cfgIncomingFresh = false;
 static volatile bool     g_cfgResetRequest  = false;
 static volatile bool     g_linkUp           = false;
-static volatile bool     g_evConnected      = false;
-static volatile bool     g_evDisconnected   = false;
-static volatile uint16_t g_connHandle       = 0xFFFF;
-static volatile int      g_disconnectReason = 0;
-static volatile uint16_t g_mtu              = 23;
 
-// safety flags shared with the BLE task and the watchdog timer
-static volatile bool     g_cutRequest   = false;  // BLE task saw a disconnect
+// safety flags shared with the watchdog timer
+static volatile bool     g_cutRequest   = false;  // the phone disconnected
 static volatile bool     g_motorsActive = false;  // any EN pin has duty > 0
 static volatile uint32_t g_motorKickMs  = 0;      // last time loop() updated the motors
 static volatile bool     g_wdTripped    = false;  // watchdog cut the motors
@@ -234,12 +228,9 @@ static uint32_t      g_lastDataMs  = 0;
 static uint32_t      g_lastStepMs  = 0;
 static uint32_t      g_brakeUntilMs = 0;
 static uint32_t      g_rateSampleMs = 0, g_rateSampleCount = 0, g_rxRate = 0;
-static int8_t        g_rssi        = 0;       // dBm as the car hears the phone, 0 = unknown
-static uint32_t      g_lastRssiMs  = 0;
+static int8_t        g_rssi        = 0;       // not measured on Classic Bluetooth: the app shows "-"
 static uint32_t      g_lastTelemetryMs = 0;
-static uint32_t      g_lastAdvCheckMs  = 0;
 static uint32_t      g_lastWaitMsgMs   = 0;
-static bool          g_advOk           = false;  // advertising started without an error
 static uint8_t       g_cfgRev      = 0;       // +1 on every settings change (the app re-reads them)
 static uint32_t      g_cfgSaveAtMs = 0;       // 0 = nothing to save
 static uint16_t      g_battMv      = 0;
@@ -256,10 +247,11 @@ static int8_t        g_printedDirL = 0, g_printedDirR = 0;
 static uint32_t      g_lastLedMs = 0;
 static bool          g_ledOn = false;
 
-static NimBLEServer*         g_server       = nullptr;
-static NimBLECharacteristic* g_telemetryChr = nullptr;
-static NimBLECharacteristic* g_configChr    = nullptr;
-static Preferences           g_prefs;
+static BluetoothSerial SerialBT;
+static Preferences     g_prefs;
+static uint8_t         g_frame[16];  // frame being received from the phone
+static uint8_t         g_frameLen = 0;
+static char            g_btAddr[18] = "";
 
 // ------------------------------------------------------------------- helpers
 static inline void put16(uint8_t* p, uint16_t v) {
@@ -325,11 +317,23 @@ static void saveConfig() {
   }
 }
 
-static void publishConfig() {  // what the app reads from the CONFIG characteristic
-  if (!g_configChr) return;
+// [type] [len] [payload] [XOR of everything before]
+static void sendFrame(uint8_t type, const uint8_t* payload, uint8_t len) {
+  uint8_t f[24];
+  f[0] = type;
+  f[1] = len;
+  memcpy(f + 2, payload, len);
+  uint8_t x = 0;
+  for (uint8_t i = 0; i < len + 2; i++) x ^= f[i];
+  f[len + 2] = x;
+  SerialBT.write(f, len + 3);
+}
+
+static void publishConfig() {  // current settings to the app
+  if (!g_linkUp) return;
   uint8_t b[8];
   configToBytes(g_cfg, b);
-  g_configChr->setValue(b, sizeof(b));
+  sendFrame(FRAME_CFG_VALUE, b, sizeof(b));
 }
 
 static void printConfig() {
@@ -408,8 +412,8 @@ static void motorBrake(CarMotor& m) {
   refreshActiveFlag();
 }
 
-// Hardware-only cut (EN off, IN low). Safe to call from the BLE task or the
-// watchdog timer; loop() does the bookkeeping afterwards.
+// Hardware-only cut (EN off, IN low). Safe to call from the watchdog timer;
+// loop() does the bookkeeping afterwards.
 static void cutMotorsRaw() {
   pwmWrite(g_left, 0);
   pwmWrite(g_right, 0);
@@ -428,7 +432,7 @@ static void brakeStop() {
   g_brakeUntilMs = millis() + BRAKE_MS;
 }
 
-// Safety layer 4: runs every 50 ms on the esp_timer task, independent of loop().
+// Safety layer 3: runs every 50 ms on the esp_timer task, independent of loop().
 static void motorWatchdogCb(void* arg) {
   (void)arg;
   if (g_motorsActive && millis() - g_motorKickMs > MOTOR_WATCHDOG_MS) {
@@ -451,125 +455,13 @@ static float rampToward(float current, float target, float maxStep) {
   return target;
 }
 
-// ------------------------------------------------------------ BLE callbacks
-// These run on the NimBLE host task. They only copy data and set flags;
-// loop() does the rest (except the immediate motor cut on disconnect).
-class ServerCallbacks : public NimBLEServerCallbacks {
- public:
-  void onConnect(NimBLEServer* server, NimBLEConnInfo& info) override {
-    g_connHandle = info.getConnHandle();
-    // Ask for a short connection interval (low latency) and a 1 s link-loss timeout.
-    server->updateConnParams(info.getConnHandle(), CONN_INTERVAL_MIN, CONN_INTERVAL_MAX, 0, CONN_TIMEOUT_10MS);
-    g_linkUp = true;
-    g_evConnected = true;
-  }
-  void onDisconnect(NimBLEServer* server, NimBLEConnInfo& info, int reason) override {
-    (void)server;
-    (void)info;
-    cutMotorsRaw();       // safety layer 3: stop the wheels right now, on the BLE task
-    g_cutRequest = true;  // loop() then brakes and disarms
-    g_linkUp = false;
-    g_connHandle = 0xFFFF;
-    g_disconnectReason = reason;
-    g_evDisconnected = true;
-  }
-  void onMTUChange(uint16_t mtu, NimBLEConnInfo& info) override {
-    (void)info;
-    g_mtu = mtu;
-  }
-};
-
-class ControlCallbacks : public NimBLECharacteristicCallbacks {
- public:
-  void onWrite(NimBLECharacteristic* chr, NimBLEConnInfo& info) override {
-    (void)info;
-    NimBLEAttValue v = chr->getValue();
-    const uint8_t* p = v.data();
-    if (v.size() < 8 || p[0] != CTRL_MAGIC) {
-      g_badPackets = g_badPackets + 1;
-      return;
-    }
-    ControlPacket k;
-    k.seq   = p[1];
-    k.flags = p[2];
-    k.a     = get16(p + 3);
-    k.b     = get16(p + 5);
-    k.aux   = p[7];
-    portENTER_CRITICAL(&g_mux);
-    g_rxPacket = k;
-    g_rxFresh = true;
-    portEXIT_CRITICAL(&g_mux);
-    g_rxCount = g_rxCount + 1;
-  }
-};
-
-class ConfigCallbacks : public NimBLECharacteristicCallbacks {
- public:
-  void onWrite(NimBLECharacteristic* chr, NimBLEConnInfo& info) override {
-    (void)info;
-    NimBLEAttValue v = chr->getValue();
-    const uint8_t* p = v.data();
-    if (v.size() >= 1 && p[0] == CFG_RESET) {
-      g_cfgResetRequest = true;
-      g_cfgIncomingFresh = true;
-      return;
-    }
-    if (v.size() < 8 || p[0] != CFG_VERSION) return;
-    CarConfig c;
-    bytesToConfig(p, c);
-    portENTER_CRITICAL(&g_mux);
-    g_cfgIncoming = c;
-    g_cfgIncomingFresh = true;
-    portEXIT_CRITICAL(&g_mux);
-  }
-};
-
-static ServerCallbacks  g_serverCallbacks;
-static ControlCallbacks g_controlCallbacks;
-static ConfigCallbacks  g_configCallbacks;
-
-static void setupBle() {
-  NimBLEDevice::init(DEVICE_NAME);
-  NimBLEDevice::setPower(9);  // +9 dBm, the ESP32 maximum: best range
-
-  g_server = NimBLEDevice::createServer();
-  g_server->setCallbacks(&g_serverCallbacks, false);
-
-  NimBLEService* svc = g_server->createService(UUID_SERVICE);
-  NimBLECharacteristic* control =
-      svc->createCharacteristic(UUID_CONTROL, NIMBLE_PROPERTY::WRITE_NR | NIMBLE_PROPERTY::WRITE);
-  control->setCallbacks(&g_controlCallbacks);
-  g_telemetryChr = svc->createCharacteristic(UUID_TELEMETRY, NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::NOTIFY);
-  g_configChr = svc->createCharacteristic(UUID_CONFIG, NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::WRITE);
-  g_configChr->setCallbacks(&g_configCallbacks);
-  publishConfig();
-  svc->start();
-
-  // Advertising. The main advert (max 31 bytes) is what every scanner sees, so
-  // it carries the service UUID (the app filters on it) AND a name:
-  //   flags 3 + 128-bit UUID 18 + short name "ESP32-C" 9 = 30 bytes.
-  // The scan response, sent when a phone asks for more, has the full name.
-  NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
-  adv->setConnectableMode(BLE_GAP_CONN_MODE_UND);   // any phone may connect
-  adv->setDiscoverableMode(BLE_GAP_DISC_MODE_GEN);  // visible to scans at all times
-  adv->setMinInterval(ADV_INTERVAL_MIN);
-  adv->setMaxInterval(ADV_INTERVAL_MAX);
-  NimBLEAdvertisementData advData;
-  advData.setFlags(BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP);
-  advData.addServiceUUID(NimBLEUUID(UUID_SERVICE));
-  advData.setName(SHORT_NAME, false);  // "shortened local name"
-  NimBLEAdvertisementData scanData;
-  scanData.setName(DEVICE_NAME);       // "complete local name"
-  adv->enableScanResponse(true);
-  const bool dataOk = adv->setAdvertisementData(advData) && adv->setScanResponseData(scanData);
-  g_advOk = dataOk && adv->start();
-  if (g_advOk) {
-    Serial.printf("[ble] Advertising as \"%s\", address %s\n", DEVICE_NAME,
-                  NimBLEDevice::getAddress().toString().c_str());
-  } else {
-    Serial.printf("[ble] ERROR: advertising did not start (%s). Retrying every second.\n",
-                  dataOk ? "start failed" : "advert data rejected");
-  }
+// ------------------------------------------------------------ Bluetooth link
+static void setupLink() {
+  uint8_t mac[6];
+  esp_read_mac(mac, ESP_MAC_BT);
+  snprintf(g_btAddr, sizeof(g_btAddr), "%02X:%02X:%02X:%02X:%02X:%02X", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+  SerialBT.begin(DEVICE_NAME);  // Classic Bluetooth serial, visible and pairable as DEVICE_NAME
+  Serial.printf("[bt] Ready as \"%s\", address %s\n", DEVICE_NAME, g_btAddr);
 }
 
 // ---------------------------------------------------------------- car logic
@@ -644,7 +536,7 @@ static void arm() {
   Serial.printf("[car] ARMED from the app. Limit %u %%, trim %+d %%.\n", g_cfg.maxSpeedPct, g_cfg.trimPct);
 }
 
-// Newest packet from the app: arm / stop edges, then wheel targets.
+// Packet from the app: arm / stop edges, then wheel targets.
 static void consumeControl() {
   if (!g_rxFresh) return;
   ControlPacket k;
@@ -726,21 +618,21 @@ static void updateCar() {
   }
 
   // ---- safety checks (any of them stops the car)
-  if (g_cutRequest) {                    // layer 3: the BLE task saw a disconnect
+  if (g_cutRequest) {                    // layer 2: the phone disconnected
     g_cutRequest = false;
     disarm(REASON_LINK_LOST);
   }
-  if (g_wdTripped) {                     // layer 4: the watchdog had to cut the motors
+  if (g_wdTripped) {                     // layer 3: the watchdog had to cut the motors
     g_wdTripped = false;
     disarm(REASON_WATCHDOG);
   }
   if (g_armed && !g_linkUp) disarm(REASON_LINK_LOST);
 
   const uint32_t silentMs = now - g_lastDataMs;
-  if (g_armed && silentMs > REARM_AFTER_MS) disarm(REASON_NO_DATA);  // layer 2b
+  if (g_armed && silentMs > REARM_AFTER_MS) disarm(REASON_NO_DATA);  // layer 1b
   const uint32_t failsafeMs = (uint32_t)g_cfg.failsafeMs10 * 10u;
   const bool fs = g_armed && silentMs > failsafeMs;
-  if (fs && !g_failsafe) {               // layer 2: short gap -> brake, hold
+  if (fs && !g_failsafe) {               // layer 1: short gap -> brake, hold
     g_failsafe = true;
     g_needNeutral = true;
     brakeStop();
@@ -879,7 +771,7 @@ static int8_t wheelPercent(const CarMotor& m) {
   return (int8_t)clampInt((int)lroundf(m.current * 100.0f), -100, 100);
 }
 
-// TELEMETRY characteristic, 20 bytes (fits the default BLE packet, no MTU change needed):
+// Telemetry, 20 bytes (sent as a 0x5A frame: t[1..19] is the payload):
 //   [0] 0x5A            [1] status bits (ST_*)       [2] last control sequence received
 //   [3] stop reason     [4..5] battery mV (uint16)   [6] battery % (255 = unknown)
 //   [7] left wheel %    [8] right wheel % (int8, -100..100, -128 = braking)
@@ -913,49 +805,95 @@ static void sendTelemetry() {
   put16(t + 15, (uint16_t)g_sensor[1]);
   put16(t + 17, (uint16_t)g_sensor[2]);
   t[19] = g_cfgRev;
-  g_telemetryChr->setValue(t, sizeof(t));
-  g_telemetryChr->notify();
+  sendFrame(FRAME_TELEMETRY, t + 1, sizeof(t) - 1);  // the type byte replaces t[0]
 }
 
-// --------------------------------------------------------------- BLE events
-static void handleBleEvents() {
+// --------------------------------------------------------------- link events
+static uint8_t payloadLength(uint8_t type) {  // 0xFF = not a frame the car accepts
+  switch (type) {
+    case FRAME_CONTROL:   return 7;
+    case FRAME_CFG_WRITE: return 8;
+    case FRAME_CFG_READ:  return 0;
+    default:              return 0xFF;
+  }
+}
+
+static void handleFrame(const uint8_t* f) {
+  const uint8_t* p = f + 2;
+  switch (f[0]) {
+    case FRAME_CONTROL: {
+      ControlPacket k;
+      k.seq   = p[0];
+      k.flags = p[1];
+      k.a     = get16(p + 2);
+      k.b     = get16(p + 4);
+      k.aux   = p[6];
+      g_rxPacket = k;
+      g_rxFresh = true;
+      g_rxCount = g_rxCount + 1;
+      consumeControl();  // every packet, so no ARM / STOP edge is missed
+      break;
+    }
+    case FRAME_CFG_WRITE:
+      if (p[0] == CFG_RESET) {
+        g_cfgResetRequest = true;
+        g_cfgIncomingFresh = true;
+      } else if (p[0] == CFG_VERSION) {
+        bytesToConfig(p, g_cfgIncoming);
+        g_cfgIncomingFresh = true;
+      }
+      break;
+    case FRAME_CFG_READ:
+      publishConfig();
+      break;
+  }
+}
+
+// Bytes from the phone -> frames. A bad byte or checksum is skipped and the
+// parser waits for the next frame start, so the stream always resynchronises.
+static void readLink() {
+  int budget = 512;
+  while (budget-- > 0 && SerialBT.available()) {
+    const uint8_t c = (uint8_t)SerialBT.read();
+    if (g_frameLen == 0 && payloadLength(c) == 0xFF) continue;
+    g_frame[g_frameLen++] = c;
+    if (g_frameLen == 2 && c != payloadLength(g_frame[0])) {
+      g_frameLen = 0;
+      g_badPackets = g_badPackets + 1;
+      continue;
+    }
+    if (g_frameLen >= 2 && g_frameLen == g_frame[1] + 3) {
+      uint8_t x = 0;
+      for (uint8_t i = 0; i + 1 < g_frameLen; i++) x ^= g_frame[i];
+      if (x == g_frame[g_frameLen - 1]) handleFrame(g_frame);
+      else g_badPackets = g_badPackets + 1;
+      g_frameLen = 0;
+    }
+  }
+}
+
+static void handleLinkEvents() {
   const uint32_t now = millis();
-  if (g_evConnected) {
-    g_evConnected = false;
+  const bool phone = SerialBT.hasClient();
+  if (phone && !g_linkUp) {
+    g_linkUp = true;
+    g_frameLen = 0;
     g_ctl = ControlPacket{0, 0, 0, 0, 0};
     g_prevArmFlag = true;  // the app must show ARM off before it can arm
     g_lastDataMs = now;
-    g_rssi = 0;
-    Serial.println("\n[ble] Phone connected. Hold ARM in the app to drive.");
-  }
-  if (g_evDisconnected) {
-    g_evDisconnected = false;
+    Serial.println("\n[bt] Phone connected. Hold ARM in the app to drive.");
+  } else if (!phone && g_linkUp) {
+    g_linkUp = false;
+    cutMotorsRaw();       // safety layer 2: stop the wheels right now
+    g_cutRequest = true;  // updateCar() then brakes and disarms
     g_ctl = ControlPacket{0, 0, 0, 0, 0};
-    g_rssi = 0;
-    Serial.printf("[ble] Phone disconnected (reason 0x%03X). Advertising again as \"%s\".\n",
-                  (unsigned)g_disconnectReason, DEVICE_NAME);
+    Serial.printf("[bt] Phone disconnected. Waiting as \"%s\".\n", DEVICE_NAME);
   }
-  if (g_linkUp && now - g_lastRssiMs >= 500) {  // signal strength as the car hears the phone
-    g_lastRssiMs = now;
-    int8_t rssi = 0;
-    if (ble_gap_conn_rssi(g_connHandle, &rssi) == 0 && rssi != 127) g_rssi = rssi;
-  }
-  // NimBLE restarts advertising after a disconnect; this is a backstop.
-  if (!g_linkUp && now - g_lastAdvCheckMs >= 1000) {
-    g_lastAdvCheckMs = now;
-    if (!NimBLEDevice::getAdvertising()->isAdvertising()) {
-      const bool ok = NimBLEDevice::getAdvertising()->start();
-      if (ok != g_advOk) {
-        g_advOk = ok;
-        Serial.println(ok ? "[ble] Advertising started." : "[ble] ERROR: advertising will not start.");
-      }
-    }
-  }
+  if (g_linkUp) readLink();
   if (!g_linkUp && now - g_lastWaitMsgMs >= 10000) {  // every 10 s while waiting
     g_lastWaitMsgMs = now;
-    Serial.printf("[ble] Waiting for the phone - %s as \"%s\" (%s). Open the app and tap Connect.\n",
-                  NimBLEDevice::getAdvertising()->isAdvertising() ? "advertising" : "NOT advertising",
-                  DEVICE_NAME, NimBLEDevice::getAddress().toString().c_str());
+    Serial.printf("[bt] Waiting for the phone as \"%s\" (%s). Pair it once in the phone's Bluetooth settings, then Connect in the app.\n",
+                  DEVICE_NAME, g_btAddr);
   }
 }
 
@@ -1002,19 +940,8 @@ static void motorTest() {
 }
 
 static void printStatus() {
-  if (g_linkUp) {
-    struct ble_gap_conn_desc d;
-    if (ble_gap_conn_find(g_connHandle, &d) == 0) {
-      Serial.printf("Phone connected: interval %.2f ms, link-loss timeout %u ms, MTU %u, RSSI %d dBm\n",
-                    d.conn_itvl * 1.25f, (unsigned)d.supervision_timeout * 10u, (unsigned)g_mtu, g_rssi);
-    } else {
-      Serial.println("Phone connected.");
-    }
-  } else {
-    Serial.printf("Waiting for the phone: %s as \"%s\", address %s\n",
-                  NimBLEDevice::getAdvertising()->isAdvertising() ? "advertising" : "NOT advertising",
-                  DEVICE_NAME, NimBLEDevice::getAddress().toString().c_str());
-  }
+  if (g_linkUp) Serial.printf("Phone connected over Classic Bluetooth (\"%s\", %s)\n", DEVICE_NAME, g_btAddr);
+  else          Serial.printf("Waiting for the phone as \"%s\" (%s)\n", DEVICE_NAME, g_btAddr);
   Serial.printf("Car: %s%s%s, left %s pwm %u, right %s pwm %u, last stop: %s\n", g_armed ? "ARMED" : "disarmed",
                 g_failsafe ? " (FAILSAFE)" : "", (g_armed && g_needNeutral) ? " (centre sticks)" : "",
                 dirText(g_left.dir), (unsigned)g_left.duty, dirText(g_right.dir), (unsigned)g_right.duty,
@@ -1039,12 +966,10 @@ static void printHelp() {
 static void printBanner() {
   Serial.println();
   Serial.println("==============================================================");
-  Serial.println(" ESP32 Universal Remote - step 2c: phone app car (BLE, L298N)");
+  Serial.println(" ESP32 Universal Remote - step 2c: phone app car (Classic Bluetooth, L298N)");
   Serial.println("==============================================================");
-  Serial.printf(" In the phone app tap Connect and pick \"%s\".\n", DEVICE_NAME);
-  Serial.println(" It is a Bluetooth LE device: connect from the app, do NOT pair it in");
-  Serial.println(" the phone's Bluetooth settings (it may not be listed there at all).");
-  Serial.println(" Hold ARM to drive. STOP brakes. Trim and speed are in the app.");
+  Serial.printf(" First time: pair \"%s\" in the phone's Bluetooth settings.\n", DEVICE_NAME);
+  Serial.printf(" Then in the app: Connect > %s. Hold ARM to drive, STOP brakes.\n", DEVICE_NAME);
   printConfig();
   printHelp();
 }
@@ -1114,13 +1039,13 @@ void setup() {
 
   loadConfig();
   setupSensors();
-  setupBle();
+  setupLink();
   printBanner();
 }
 
 void loop() {
   readSerial();
-  handleBleEvents();
+  handleLinkEvents();
   applyIncomingConfig();
   consumeControl();
   updateCar();

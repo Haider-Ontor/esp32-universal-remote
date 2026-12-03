@@ -193,6 +193,15 @@
   }
   #termBtn.live { border-color: var(--ok); color: var(--ok); }
 
+  /* car chooser (Android app): paired Classic devices, or scan for a BLE car */
+  #pick { position: fixed; inset: 0; z-index: 13; background: rgba(6, 9, 13, .85); display: grid; place-items: center; padding: 12px; touch-action: pan-y; }
+  .pickBox { width: min(520px, 100%); max-height: 100%; overflow-y: auto; }
+  .pickBox h3 { margin: 0 0 4px; font-size: 16px; }
+  #pickList { display: flex; flex-direction: column; gap: 6px; margin: 8px 0; }
+  #pickList button { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 12px 14px; border-radius: 12px; background: var(--panel2); border: 1px solid var(--line); font-weight: 600; text-align: left; }
+  #pickList button small { color: var(--muted); font-weight: 500; }
+  #pickList button.car { border-color: var(--accent); }
+
   /* in-app update (Android app only) */
   body:not(.native) .nativeOnly { display: none !important; }
   #setBtn { position: relative; }
@@ -392,6 +401,16 @@
       <div class="sensorHead lbl"><span>Name</span><span>Unit</span><span>Scale</span><span>Dec.</span></div>
       <div id="sensorEdit"></div>
     </div>
+  </div>
+</div>
+
+<!-- Car chooser (Android app) -->
+<div id="pick" class="hidden" role="dialog" aria-label="Choose the car">
+  <div class="card pickBox">
+    <h3>Connect to the car</h3>
+    <p class="hint">Paired Bluetooth devices. First time: pair ESP32-Car in the phone's Bluetooth settings.</p>
+    <div id="pickList"></div>
+    <div class="btnRow"><button class="secondary" id="pickBle">Bluetooth LE car (scan)</button><button class="secondary" id="pickCancel">Cancel</button></div>
   </div>
 </div>
 
@@ -764,6 +783,120 @@ class NativeBleLink {
   }
 }
 
+// Android app: the car over Classic Bluetooth serial (SPP), firmware/BT_App_Car.
+// The same packets as BLE, each sent as a frame: [type][length][payload][XOR].
+const FRAME = { CONTROL: 0xA5, TELEM: 0x5A, CFG_WRITE: 0xC5, CFG_READ: 0xC6, CFG_VALUE: 0xC7 };
+function frame(type, payload) {
+  const f = new Uint8Array(payload.length + 3);
+  f[0] = type; f[1] = payload.length; f.set(payload, 2);
+  let x = 0;
+  for (let i = 0; i < f.length - 1; i++) x ^= f[i];
+  f[f.length - 1] = x;
+  return f;
+}
+class ClassicLink {
+  constructor(dev) {
+    this.dev = dev; this.bt = window.NativeBle.BtSerial; this.rx = []; this.cfgWait = null;
+    this.up = false; this.downReported = true; this.busy = false; this.userClose = false; this.isDemo = false;
+  }
+  get name() { return this.dev.name || this.dev.address; }
+  async choose() {}
+  async open() {
+    this.userClose = false;
+    if (Term.state !== 'idle') throw new Error('the terminal is using Bluetooth - disconnect it there first');
+    if (!ClassicLink.subs) {  // one set of listeners for the app's lifetime, routed to the current link
+      ClassicLink.subs = [
+        await this.bt.addListener('data', ev => { const l = ClassicLink.active; if (l && l.up) l.onData(ev.data); }),
+        await this.bt.addListener('disconnected', () => { const l = ClassicLink.active; if (l && l.up) l.dropped(); }),
+      ];
+    }
+    ClassicLink.active = this;
+    await withTimeout(this.bt.connect({ address: this.dev.address }), 15000, 'the car did not answer');
+    this.rx = []; this.up = true; this.downReported = false;
+  }
+  write(bytes) { return this.bt.write({ data: bytesToB64(bytes) }); }
+  sendControl(buf) {
+    if (!this.up || this.busy) return false;
+    this.busy = true;
+    this.write(frame(FRAME.CONTROL, new Uint8Array(buf).subarray(1)))
+      .catch(() => { App.stats.errors++; }).finally(() => { this.busy = false; });
+    return true;
+  }
+  readConfig() {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { this.cfgWait = null; reject(new Error('no answer from the car')); }, 2000);
+      this.cfgWait = dv => { clearTimeout(timer); this.cfgWait = null; resolve(dv); };
+      this.write(frame(FRAME.CFG_READ, new Uint8Array(0))).catch(e => { clearTimeout(timer); this.cfgWait = null; reject(e); });
+    });
+  }
+  async writeConfig(buf) {
+    const p = new Uint8Array(8);
+    p.set(new Uint8Array(buf).subarray(0, 8));  // a 1-byte reset [FE] becomes FE 00 .. 00
+    await this.write(frame(FRAME.CFG_WRITE, p));
+  }
+  onData(b64) {  // bytes from the car -> frames (resynchronises after any bad byte)
+    for (const c of b64ToBytes(b64)) {
+      const r = this.rx;
+      if (!r.length && c !== FRAME.TELEM && c !== FRAME.CFG_VALUE) continue;
+      r.push(c);
+      if (r.length === 2 && c !== (r[0] === FRAME.TELEM ? 19 : 8)) { this.rx = []; continue; }
+      if (r.length >= 2 && r.length === r[1] + 3) {
+        let x = 0;
+        for (let i = 0; i < r.length - 1; i++) x ^= r[i];
+        this.rx = [];
+        if (x !== r[r.length - 1]) { App.stats.errors++; continue; }
+        const p = Uint8Array.from(r.slice(2, -1));
+        if (r[0] === FRAME.TELEM) { const t = new Uint8Array(20); t[0] = 0x5A; t.set(p, 1); App.onTelemetry(new DataView(t.buffer)); }
+        else if (this.cfgWait) this.cfgWait(new DataView(p.buffer));
+      }
+    }
+  }
+  close() {
+    this.userClose = true;
+    this.bt.disconnect().catch(() => {}).finally(() => this.dropped());
+  }
+  dropped() {  // reports once per connection
+    const wasOpen = this.up;
+    this.up = false; this.busy = false;
+    if (this.downReported) return;
+    this.downReported = true;
+    App.onLinkDown(this.userClose, wasOpen);
+  }
+}
+
+async function ensureNearby() {  // Android: asks for the "Nearby devices" permission the first time
+  if (!NativeBleLink.ready) {
+    await window.NativeBle.BleClient.initialize({ androidNeverForLocation: true });
+    NativeBleLink.ready = true;
+  }
+}
+
+// Android app: which car? A paired Classic Bluetooth device, or scan for a BLE car.
+async function chooseCar() {
+  let devices = [];
+  try { await ensureNearby(); devices = (await window.NativeBle.BtSerial.list()).devices || []; }
+  catch (e) { App.note('Bluetooth: ' + (e.message || e), 'bad'); }
+  const rank = d => (d.address === S.carAddr ? 2 : 0) + (/car/i.test(d.name || '') ? 1 : 0);
+  devices.sort((a, b) => rank(b) - rank(a));
+  const list = $('#pickList');
+  list.innerHTML = devices.length ? '' : '<p class="hint">No paired devices yet.</p>';
+  return new Promise(resolve => {
+    const done = v => { $('#pick').classList.add('hidden'); resolve(v); };
+    devices.forEach(d => {
+      const b = document.createElement('button');
+      b.className = rank(d) ? 'car' : '';
+      const n = document.createElement('span'); n.textContent = d.name || 'Unnamed';
+      const a = document.createElement('small'); a.textContent = d.address;
+      b.append(n, a);
+      b.addEventListener('click', () => done({ dev: d }));
+      list.appendChild(b);
+    });
+    $('#pickBle').onclick = () => done({ ble: true });
+    $('#pickCancel').onclick = () => done(null);
+    $('#pick').classList.remove('hidden');
+  });
+}
+
 class DemoLink {
   constructor() { this.car = new DemoCar(dv => App.onTelemetry(dv)); this.isDemo = true; this.userClose = false; this.name = 'Demo car'; }
   async choose() {}
@@ -874,7 +1007,14 @@ const App = {
       if (why) { this.note(why, 'bad'); return; }
       try { const ok = await navigator.bluetooth.getAvailability(); if (!ok) { this.note('Bluetooth is off or not available on this phone.', 'bad'); return; } } catch (e) { /* older Chrome */ }
     }
-    const link = demo ? new DemoLink() : (window.NativeBle ? new NativeBleLink() : new BleLink());
+    let link;
+    if (demo) link = new DemoLink();
+    else if (window.NativeBle) {  // Android app: pick a paired car (Classic) or scan for a BLE car
+      const pick = await chooseCar();
+      if (!pick) return;
+      if (pick.dev) { S.carAddr = pick.dev.address; saveApp(); }
+      link = pick.ble ? new NativeBleLink() : new ClassicLink(pick.dev);
+    } else link = new BleLink();
     try {
       await link.choose();  // the phone's device chooser
     } catch (e) {
@@ -1258,10 +1398,7 @@ const Term = {
   async refresh() {
     if (!this.bt) return;
     try {
-      if (!NativeBleLink.ready) {  // asks for the "Nearby devices" permission the first time
-        await window.NativeBle.BleClient.initialize({ androidNeverForLocation: true });
-        NativeBleLink.ready = true;
-      }
+      await ensureNearby();
       this.devices = (await this.bt.list()).devices || [];
     } catch (e) { this.devices = []; this.sys('Bluetooth: ' + (e.message || e)); }
     const sel = $('#termDev');
@@ -1278,6 +1415,10 @@ const Term = {
   async connect() {
     const addr = $('#termDev').value;
     if (!this.bt || !addr) { this.sys('Pick a paired device first.'); return; }
+    if (App.link instanceof ClassicLink && App.link.up) {  // one Classic Bluetooth connection at a time
+      this.sys('The car is using Bluetooth. Disconnect the car first (Settings > Disconnect).');
+      return;
+    }
     const d = this.devices.find(x => x.address === addr);
     S.term.last = addr; saveApp();
     if (!this.subs) {
@@ -1307,6 +1448,7 @@ const Term = {
     this.sys('Connection lost.'); haptic([60, 40, 60]);
   },
   onData(b64) {
+    if (this.state !== 'on') return;  // data for the car link, not the terminal
     const bytes = b64ToBytes(b64);
     if (S.term.hex) this.lineOut('rx', toHex(bytes));
     else this.stream('rx', this.decoder.decode(bytes, { stream: true }));

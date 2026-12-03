@@ -44,13 +44,41 @@ FAKE_PLUGIN = r"""
   const listeners = {}; const bt = window.__bt = { writes: [], connected: false };
   const b64 = bytes => btoa(String.fromCharCode(...bytes));
   const BtSerial = {
-    async list() { return { devices: [{ name: 'ESP32-A1B2C3', address: '24:6F:28:A1:B2:C3' }, { name: 'Headphones', address: '00:11:22:33:44:55' }] }; },
+    async list() { return { devices: [{ name: 'ESP32-A1B2C3', address: '24:6F:28:A1:B2:C3' }, { name: 'Headphones', address: '00:11:22:33:44:55' }, { name: 'ESP32-Car', address: 'CA:FE:00:00:00:01' }] }; },
     async connect({ address }) { if (address !== '24:6F:28:A1:B2:C3') throw new Error('Could not connect: read failed'); bt.connected = true; },
     async write({ data }) { if (!bt.connected) throw new Error('Not connected'); bt.writes.push(atob(data)); },
     async disconnect() { bt.connected = false; },
     async addListener(ev, cb) { listeners[ev] = cb; return { remove() {} }; },
   };
   window.__btRx = bytes => listeners.data({ data: b64(bytes) });
+  // a paired car running firmware/BT_App_Car: frames in, telemetry frames out (split in two chunks)
+  const CAR = 'CA:FE:00:00:00:01';
+  const fr = (type, p) => { const f = [type, p.length, ...p]; f.push(f.reduce((x, b) => x ^ b, 0)); return f; };
+  bt.car = null;
+  const carEmit = bytes => { if (listeners.data) { listeners.data({ data: b64(bytes.slice(0, 7)) }); listeners.data({ data: b64(bytes.slice(7)) }); } };
+  BtSerial.connect = async ({ address }) => {
+    if (window.__refuse) throw new Error('Could not connect: read failed');
+    if (address === CAR) {
+      bt.car = bt.car || new DemoCar(dv => carEmit(fr(0x5A, Array.from(new Uint8Array(dv.buffer)).slice(1))));
+      bt.car.start(); bt.connected = 'car'; return;
+    }
+    if (address !== '24:6F:28:A1:B2:C3') throw new Error('Could not connect: read failed');
+    bt.connected = true;
+  };
+  const plainWrite = BtSerial.write;
+  BtSerial.write = async ({ data }) => {
+    if (bt.connected !== 'car') return plainWrite({ data });
+    const f = Uint8Array.from(atob(data), c => c.charCodeAt(0));
+    bt.carFrames = (bt.carFrames || 0) + 1;
+    const x = f.slice(0, -1).reduce((a, b) => a ^ b, 0);
+    if (x !== f[f.length - 1] || f[1] !== f.length - 3) { bt.carBad = (bt.carBad || 0) + 1; return; }
+    const p = f.slice(2, -1);
+    if (f[0] === 0xA5) bt.car.onControl(new DataView(Uint8Array.from([0xA5, ...p]).buffer));
+    else if (f[0] === 0xC5) bt.car.onConfig(new DataView(p[0] === 0xFE ? Uint8Array.from([0xFE]).buffer : p.buffer));
+    else if (f[0] === 0xC6) carEmit(fr(0xC7, Array.from(new Uint8Array(PROTO.encodeConfig(bt.car.cfg)))));
+  };
+  BtSerial.disconnect = async () => { if (bt.car) bt.car.stop(); bt.connected = false; };
+  window.__carDrop = () => { bt.car.stop(); bt.connected = false; listeners.disconnected({}); };
   window.__btDrop = () => { bt.connected = false; listeners.disconnected({}); };
   const upd = window.__upd = { installs: [], allowed: false };
   let progressCb = null;
@@ -104,7 +132,8 @@ async def main():
         check(await page.evaluate("typeof NativeBleLink") == 'function', 'NativeBleLink present')
         check('https' not in await text(page, '#msg'), 'no "needs https" warning in the app: ' + await text(page, '#msg'))
 
-        await page.click('#connBig'); await page.wait_for_timeout(700)
+        await page.click('#connBig'); await page.wait_for_timeout(200)
+        await page.click('#pickBle'); await page.wait_for_timeout(700)
         nb = await page.evaluate("window.__nb")
         check(nb['initOpts'] == {'androidNeverForLocation': True}, 'initialize(androidNeverForLocation)')
         check(nb['reqOpts']['services'] == ['7e1a0001-3c5d-4b8e-9f21-6a4c2d8e1b70'], 'device chooser filters on the car service')
@@ -191,6 +220,34 @@ async def main():
         check('tap Update' in await text(page, '#updStatus'), 'installer step explained: ' + await text(page, '#updStatus'))
         await page.screenshot(path=f"{OUT}/12_update.png")
         await page.click('#closeSheet')
+        # ---- the car over Classic Bluetooth (firmware/BT_App_Car)
+        print("== classic car")
+        await page.click('#connBig'); await page.wait_for_timeout(300)
+        names = await page.evaluate("[...document.querySelectorAll('#pickList button span')].map(s => s.textContent)")
+        check(names and names[0] == 'ESP32-Car', 'chooser lists the car first: %s' % names)
+        await page.screenshot(path=f"{OUT}/13_chooser.png")
+        await page.click('#pickList button.car'); await page.wait_for_timeout(800)
+        check(await text(page, '#connText') == 'ESP32-Car' and await text(page, '#state') == 'DISARMED', 'car connected over Classic: ' + await text(page, '#state'))
+        check(await text(page, '#speedVal') == '60%', 'settings read over Classic: ' + await text(page, '#speedVal'))
+        await hold_arm(page); await page.wait_for_timeout(300)
+        check(await text(page, '#state') == 'ARMED', 'armed over Classic')
+        await push(page, '#zoneL', 11, -160); await page.wait_for_timeout(900)
+        check(await text(page, '#wheelLv') == '+60%', 'joystick drives the car: ' + await text(page, '#wheelLv'))
+        check(await text(page, '#link') in ('49/50 Hz', '50/50 Hz', '51/50 Hz'), 'link rate ' + await text(page, '#link'))
+        await page.click('[data-adj="trim"][data-d="1"]'); await page.wait_for_timeout(600)
+        check(await page.evaluate("window.__bt.car.cfg.trim") == 1 and await text(page, '#trimVal') == 'R +1%', 'trim reaches the car')
+        check(not await page.evaluate("window.__bt.carBad || 0"), 'every frame from the app has a good checksum')
+        await page.screenshot(path=f"{OUT}/14_classic_driving.png")
+        await page.click('#termBtn'); await page.click('#termConn'); await page.wait_for_timeout(200)
+        check('car is using Bluetooth' in await text(page, '#termOut'), 'terminal refuses while the car is connected')
+        await page.click('#termClose')
+        await page.evaluate("window.__refuse = true; window.__carDrop()"); await page.wait_for_timeout(300)
+        check('Reconnecting' in await text(page, '#connText'), 'car link lost -> reconnecting')
+        await page.evaluate("window.__refuse = false"); await page.wait_for_timeout(2500)
+        check(await text(page, '#connText') == 'ESP32-Car' and await text(page, '#state') == 'DISARMED', 'reconnected, disarmed')
+        await lift(page, '#zoneL', 11)
+        await page.click('#setBtn'); await page.click('#sheetDisconnect'); await page.wait_for_timeout(300); await page.click('#closeSheet')
+        check(await text(page, '#connText') == 'Connect', 'car disconnected')
         check(not errors, 'no JS errors: ' + '; '.join(errors))
         await b.close()
     print(f"\n{passes} passed, {len(fails)} failed")

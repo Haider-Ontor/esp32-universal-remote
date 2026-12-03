@@ -30,7 +30,7 @@ The project is built one step at a time. **Step 1, a Bluetooth gamepad link, is 
 | 1 | Bluetooth gamepad link: scan Classic + BLE, pick a device over Serial, connect, read sticks and buttons | ✅ Working with the EasySMX X10 (2 Dec 2026) |
 | 2 | Drive a two-motor car (L298N): RT forward, LT reverse, left stick steers, with layered connection-loss safety | 🧪 Builds; safety logic checked in a host simulation (2 Dec 2026); not yet tested on the car |
 | 2a | Controller mapper app (PC, Python): live view, input isolation, Learn, calibration, mapping saved in the car's flash | 🧪 GUI self-test passes on Windows against the simulated car (2 Dec 2026); not yet tested with the real car |
-| 2c | Phone app over BLE (Android APK + browser page): analog joysticks, trim, speed limit, live car status | 🧪 Firmware checked in a host simulation, app tested in headless Chrome (2 Dec 2026); APK built by GitHub Actions; not yet tested on the car |
+| 2c | Phone app (Android APK + browser page) over Classic Bluetooth or BLE: analog joysticks, trim, speed limit, live car status, Bluetooth terminal, in-app update | 🧪 Firmware checked in a host simulation, app tested in headless Chrome (2 Dec 2026); APK built by GitHub Actions; not yet tested on the car |
 | 2b | More remote actions; mode selection | Planned |
 | 3 | IR: send and learn (TV / AC codes) | Planned |
 | 4 | RF (433 MHz): send and scan | Planned |
@@ -325,10 +325,11 @@ While the app is streaming, the human `[car] …` status line is muted.
 
 ## Phone app (step 2c)
 
-Drive the car from an Android phone over Bluetooth LE: analog joysticks (two-stick, one-stick or tank), hold-to-arm, STOP, speed limit, **trim** to fix a car that pulls left or right, and live status on one screen (connection, signal, latency, battery, wheel output, sensors). Car settings are saved in the ESP32's flash.
+Drive the car from an Android phone over Bluetooth (Classic serial; BLE also supported): analog joysticks (two-stick, one-stick or tank), hold-to-arm, STOP, speed limit, **trim** to fix a car that pulls left or right, and live status on one screen (connection, signal, latency, battery, wheel output, sensors). Car settings are saved in the ESP32's flash.
 
 - **Install:** download **ESP32-Car-Remote.apk** from the [apk-latest release](../../releases/tag/apk-latest) on the phone and open it (allow "Install unknown apps" when asked). GitHub Actions rebuilds it on every change to `app/` or `android-app/`.
-- **Car firmware:** `firmware/BLE_App_Car_NimBLE` — board **esp32 > ESP32 Dev Module** (not the Bluepad32 board), library **NimBLE-Arduino 2.x**.
+- **Car firmware:** `firmware/BT_App_Car` — board **esp32 > ESP32 Dev Module** (not the Bluepad32 board), no extra library. Pair **ESP32-Car** once in the phone's Bluetooth settings, then Connect in the app.
+- **Also in the app:** a Bluetooth terminal (Classic serial devices, like *Serial Bluetooth Terminal*) and an **Update** button (Settings > App) that installs new builds from the release.
 - **Browser version:** `app/index.html` works in Chrome on Android when served over https (e.g. GitHub Pages); **DEMO** drives a simulated car.
 - Details, protocol and test checklist: [notes/04-phone-app-ble.md](notes/04-phone-app-ble.md). Android project: [android-app/](android-app/README.md).
 
