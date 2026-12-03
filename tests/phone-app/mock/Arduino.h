@@ -70,5 +70,6 @@ struct HostSerial {
   }
   void println(const char* s = "") { out(s); out("\n"); }
   void print(const char* s) { out(s); }
+  size_t write(uint8_t c) { char b[2] = {(char)c, 0}; out(b); return 1; }
 };
 extern HostSerial Serial;
