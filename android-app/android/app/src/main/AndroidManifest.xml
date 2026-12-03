@@ -41,6 +41,8 @@
     <!-- Permissions -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- in-app update: hand the downloaded APK to Android's installer -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
     <!-- Bluetooth LE (the BLE plugin adds these too; declared here to set the flags).
          Android 12+: scan/connect only - the app never uses scans for location, so no

@@ -40,9 +40,38 @@ FAKE_PLUGIN = r"""
     async disconnect(id) { log.disconnects++; if (!connected) return; connected = false; car.stop(); const cb = onDisc; setTimeout(() => cb && cb(id), 5); },
   };
   window.__dropLink = () => { connected = false; car.stop(); onDisc && onDisc('AA:BB:CC:DD:EE:FF'); };
-  window.NativeBle = { BleClient, ConnectionPriority: { CONNECTION_PRIORITY_HIGH: 1 }, platform: 'android' };
+  // Classic Bluetooth serial bridge (MainActivity.BtSerial) and updater (MainActivity.Updater)
+  const listeners = {}; const bt = window.__bt = { writes: [], connected: false };
+  const b64 = bytes => btoa(String.fromCharCode(...bytes));
+  const BtSerial = {
+    async list() { return { devices: [{ name: 'ESP32-A1B2C3', address: '24:6F:28:A1:B2:C3' }, { name: 'Headphones', address: '00:11:22:33:44:55' }] }; },
+    async connect({ address }) { if (address !== '24:6F:28:A1:B2:C3') throw new Error('Could not connect: read failed'); bt.connected = true; },
+    async write({ data }) { if (!bt.connected) throw new Error('Not connected'); bt.writes.push(atob(data)); },
+    async disconnect() { bt.connected = false; },
+    async addListener(ev, cb) { listeners[ev] = cb; return { remove() {} }; },
+  };
+  window.__btRx = bytes => listeners.data({ data: b64(bytes) });
+  window.__btDrop = () => { bt.connected = false; listeners.disconnected({}); };
+  const upd = window.__upd = { installs: [], allowed: false };
+  let progressCb = null;
+  const Updater = {
+    async info() { return { versionCode: 3, versionName: '1.0.3' }; },
+    async install({ url }) {
+      if (!upd.allowed) { upd.allowed = true; throw new Error('ALLOW_INSTALLS'); }
+      for (const p of [10, 55, 100]) { progressCb && progressCb({ percent: p, bytes: p * 50000 }); await new Promise(r => setTimeout(r, 20)); }
+      upd.installs.push(url);
+    },
+    async addListener(ev, cb) { progressCb = cb; return { remove() { progressCb = null; } }; },
+  };
+  window.NativeBle = { BleClient, ConnectionPriority: { CONNECTION_PRIORITY_HIGH: 1 }, BtSerial, Updater, platform: 'android' };
 })();
 """
+
+APK_URL = "https://github.com/Haider-Ontor/esp32-universal-remote/releases/download/apk-latest/ESP32-Car-Remote.apk"
+RELEASE = {"body": "ESP32 Car Remote, build 5\n          versionCode: 5", "assets": [{"name": "ESP32-Car-Remote.apk", "size": 4917703, "browser_download_url": APK_URL}]}
+RX_SPLIT = """() => { const e = new TextEncoder();
+  __btRx(e.encode('[bt] ESP32-A1B2C3  disc')); __btRx(e.encode('overable\\r\\nTemp 21.5 '));
+  const deg = e.encode('\\u00b0C\\r\\n'); __btRx(deg.slice(0, 1)); __btRx(deg.slice(1)); }"""
 
 async def text(p, s): return (await p.locator(s).inner_text()).strip()
 async def hold_arm(page, ms=650):
@@ -62,6 +91,8 @@ async def main():
         b = await p.chromium.launch(executable_path="/usr/bin/google-chrome", args=["--no-sandbox"])
         ctx = await b.new_context(viewport={"width": 915, "height": 412}, device_scale_factor=2, is_mobile=True, has_touch=True)
         await ctx.add_init_script(FAKE_PLUGIN)
+        import json
+        await ctx.route('https://api.github.com/**', lambda r: r.fulfill(status=200, content_type='application/json', headers={'Access-Control-Allow-Origin': '*'}, body=json.dumps(RELEASE)))
         page = await ctx.new_page()
         errors = []
         page.on("pageerror", lambda e: errors.append(str(e)))
@@ -71,7 +102,7 @@ async def main():
         check(await page.evaluate("document.body.classList.contains('native')"), 'native mode detected')
         check(not await page.locator('#fsBtn').is_visible(), 'full-screen button hidden (native full screen)')
         check(await page.evaluate("typeof NativeBleLink") == 'function', 'NativeBleLink present')
-        check(await text(page, '#msg') == 'Tap Connect and choose ESP32-Car.', 'no "needs https" warning in the app: ' + await text(page, '#msg'))
+        check('https' not in await text(page, '#msg'), 'no "needs https" warning in the app: ' + await text(page, '#msg'))
 
         await page.click('#connBig'); await page.wait_for_timeout(700)
         nb = await page.evaluate("window.__nb")
@@ -112,6 +143,54 @@ async def main():
         await page.click('#sheetDisconnect'); await page.wait_for_timeout(1500)
         check(await text(page, '#connText') == 'Connect', 'idle after disconnect')
         check(await page.evaluate("window.__nb.connects") == connects, 'no reconnect after the user disconnects')
+        await page.click('#closeSheet'); await page.wait_for_timeout(100)
+        # ---- built-in Bluetooth terminal (Classic SPP)
+        print("== terminal")
+        await page.click('#termBtn'); await page.wait_for_timeout(300)
+        opts = await page.evaluate("[...document.querySelectorAll('#termDev option')].map(o => o.textContent)")
+        check(bool(opts) and opts[0].startswith('ESP32-A1B2C3'), 'paired devices listed: %s' % opts)
+        await page.click('#termConn'); await page.wait_for_timeout(200)
+        check(await text(page, '#termConn') == 'Disconnect' and await page.evaluate("window.__bt.connected"), 'terminal connected')
+        await page.evaluate(RX_SPLIT)
+        await page.wait_for_timeout(100)
+        lines = await page.evaluate("[...document.querySelectorAll('#termOut .rx')].map(d => d.innerText)")
+        check(lines == ['[bt] ESP32-A1B2C3  discoverable', 'Temp 21.5 °C'], 'received lines joined/split right: %s' % lines)
+        await page.fill('#termText', 'hello'); await page.press('#termText', 'Enter'); await page.wait_for_timeout(100)
+        check(await page.evaluate("window.__bt.writes.at(-1)") == 'hello\r\n', 'sent with CR+LF')
+        check(await page.evaluate("[...document.querySelectorAll('#termOut .tx')].at(-1).innerText") == 'hello', 'local echo')
+        await page.select_option('#termEol', 'lf'); await page.click('#termMacros button[data-m="1"]'); await page.wait_for_timeout(100)
+        check(await page.evaluate("window.__bt.writes.at(-1)") == 'i\n', 'macro M2 sends "i" + LF')
+        await page.click('#termHex'); await page.evaluate("__btRx([0x48, 0x69, 0x0d, 0x0a])"); await page.wait_for_timeout(100)
+        check(await page.evaluate("[...document.querySelectorAll('#termOut .rx')].at(-1).innerText") == '48 69 0D 0A', 'hex view')
+        await page.click('#termHex'); await page.click('#termTs')
+        await page.evaluate("__btRx(new TextEncoder().encode('tick\\n'))"); await page.wait_for_timeout(100)
+        ts = await page.evaluate("[...document.querySelectorAll('#termOut .rx')].at(-1).querySelector('.ts')?.innerText || ''")
+        check(len(ts) == 12 and ts[2] == ':', 'timestamps: ' + ts)
+        await page.click('#termEdit')
+        await page.fill('#termMacros input[data-m="3"]', 'reset')
+        await page.click('#termEdit')
+        check(await text(page, '#termMacros button[data-m="3"]') == 'reset', 'macro edited')
+        check(await page.evaluate("JSON.parse(localStorage.getItem('esp32car.app.v1')).term.macros[3]") == 'reset', 'macro saved on the phone')
+        await page.screenshot(path=f"{OUT}/11_terminal.png")
+        await page.evaluate("__btDrop()"); await page.wait_for_timeout(100)
+        check(await text(page, '#termConn') == 'Connect' and 'Connection lost' in await text(page, '#termOut'), 'dropped link shown')
+        await page.select_option('#termDev', '00:11:22:33:44:55'); await page.click('#termConn'); await page.wait_for_timeout(200)
+        check('Could not connect' in await text(page, '#termOut') and await text(page, '#termConn') == 'Connect', 'connect failure reported')
+        await page.click('#termClose')
+
+        # ---- in-app update (GitHub release faked: build 5, this app is build 3)
+        print("== update")
+        check(await page.evaluate("document.querySelector('#setBtn').classList.contains('badge')"), 'update badge on Settings')
+        await page.click('#setBtn'); await page.wait_for_timeout(200)
+        check(await text(page, '#updVer') == '1.0.3 (build 3)', 'version shown: ' + await text(page, '#updVer'))
+        check(await text(page, '#updInstall') == 'Update to build 5 (4.9 MB)', 'update button: ' + await text(page, '#updInstall'))
+        await page.click('#updInstall'); await page.wait_for_timeout(200)
+        check('Install unknown apps' in await text(page, '#updStatus'), 'first time: asks to allow installs')
+        await page.click('#updInstall'); await page.wait_for_timeout(300)
+        check(await page.evaluate("window.__upd.installs[0]") == APK_URL, 'downloads the release APK')
+        check('tap Update' in await text(page, '#updStatus'), 'installer step explained: ' + await text(page, '#updStatus'))
+        await page.screenshot(path=f"{OUT}/12_update.png")
+        await page.click('#closeSheet')
         check(not errors, 'no JS errors: ' + '; '.join(errors))
         await b.close()
     print(f"\n{passes} passed, {len(fails)} failed")

@@ -59,7 +59,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           NOTES="ESP32 Car Remote, build ${{ github.run_number }} from ${GITHUB_SHA::7} (branch ${{ github.ref_name }}).
-          On the phone: download ESP32-Car-Remote.apk below, open it, and allow installing from this source when Android asks."
+          On the phone: download ESP32-Car-Remote.apk below, open it, and allow installing from this source when Android asks.
+          After that, Settings > App > Check for update in the app installs new builds.
+          versionCode: ${{ github.run_number }}"
           if ! gh release view apk-latest >/dev/null 2>&1; then
             gh release create apk-latest --title "ESP32 Car Remote - latest APK" --notes "$NOTES" --prerelease --target "$GITHUB_SHA"
           else

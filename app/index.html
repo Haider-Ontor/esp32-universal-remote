@@ -155,6 +155,49 @@
   .hidden { display: none !important; }
   body.native #fsBtn, body.native .webOnly { display: none !important; }
 
+  /* ---------------------------------------------- Bluetooth terminal (Classic SPP) */
+  #term {
+    position: fixed; inset: 0; z-index: 12; background: var(--bg); display: flex; flex-direction: column;
+    padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  }
+  .tbar { display: flex; align-items: center; gap: 8px; padding: 6px 10px; background: var(--panel); border-bottom: 1px solid var(--line); }
+  .topts { overflow-x: auto; touch-action: pan-x; }
+  .tbtn { height: 40px; padding: 0 14px; border-radius: 10px; font-weight: 700; flex: none; }
+  .tbtn:disabled { opacity: .45; }
+  #termDev, #termEol { height: 40px; background: var(--panel2); color: var(--text); border: 1px solid var(--line); border-radius: 10px; padding: 0 8px; font: inherit; }
+  #termDev { flex: 1; min-width: 0; }
+  #termEol { height: 34px; flex: none; }
+  .chip { flex: none; height: 34px; padding: 0 12px; border-radius: 999px; background: var(--panel2); border: 1px solid var(--line); font-weight: 600; color: var(--muted); }
+  .chip.on { background: rgba(63, 182, 255, .18); border-color: var(--accent); color: var(--accent); }
+  #termDot.on { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+  #termDot.busy { background: var(--warn); animation: pulse .8s infinite alternate; }
+  #termOut {
+    flex: 1; min-height: 0; overflow-y: auto; touch-action: pan-y; padding: 8px 12px;
+    font: 13px/1.4 ui-monospace, "Cascadia Mono", Menlo, Consolas, monospace; white-space: pre-wrap; word-break: break-all;
+    user-select: text; -webkit-user-select: text;
+  }
+  #termOut .tx { color: var(--accent); }
+  #termOut .sys { color: var(--muted); font-style: italic; }
+  #termOut .ts { color: var(--muted); margin-right: 8px; }
+  .macros { display: flex; gap: 6px; padding: 6px 10px; overflow-x: auto; touch-action: pan-x; border-top: 1px solid var(--line); }
+  .macros button, .macros input {
+    flex: none; height: 36px; padding: 0 12px; border-radius: 10px; background: var(--panel2); border: 1px solid var(--line);
+    font-weight: 600; max-width: 40vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .macros input { width: 120px; color: var(--text); font: 14px ui-monospace, monospace; user-select: text; -webkit-user-select: text; }
+  .macros button.empty { color: var(--muted); border-style: dashed; }
+  .tin { display: flex; gap: 8px; padding: 8px 10px; background: var(--panel); border-top: 1px solid var(--line); }
+  #termText {
+    flex: 1; min-width: 0; height: 44px; border-radius: 10px; border: 1px solid var(--line); background: var(--panel2);
+    color: var(--text); font: 16px ui-monospace, monospace; padding: 0 12px; user-select: text; -webkit-user-select: text;
+  }
+  #termBtn.live { border-color: var(--ok); color: var(--ok); }
+
+  /* in-app update (Android app only) */
+  body:not(.native) .nativeOnly { display: none !important; }
+  #setBtn { position: relative; }
+  #setBtn.badge::after { content: ""; position: absolute; top: 5px; right: 5px; width: 9px; height: 9px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 6px var(--ok); }
+
   /* portrait: status on top, both sticks below */
   @media (orientation: portrait) {
     #bar { flex-wrap: wrap; }
@@ -224,6 +267,9 @@
   </div>
   <button id="fsBtn" class="iconBtn" aria-label="Full screen">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/></svg>
+  </button>
+  <button id="termBtn" class="iconBtn" aria-label="Bluetooth terminal">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="4" width="19" height="16" rx="3"/><path d="M7 9.5l3 2.5-3 2.5M12.5 15h4.5"/></svg>
   </button>
   <button id="setBtn" class="iconBtn" aria-label="Settings">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><circle cx="12" cy="12" r="8.2" stroke-width="3.2" stroke-dasharray="3.2 3.24"/><circle cx="12" cy="12" r="6" stroke-width="2"/><circle cx="12" cy="12" r="2.2" stroke-width="2"/></svg>
@@ -297,6 +343,16 @@
       </div>
     </div>
 
+    <div class="card sec nativeOnly" id="updSec">
+      <h3>App</h3>
+      <div class="kv"><span>Version</span><span id="updVer">-</span></div>
+      <p class="hint" id="updStatus">New builds come from the apk-latest release on GitHub.</p>
+      <div class="btnRow">
+        <button class="secondary" id="updCheck">Check for update</button>
+        <button class="primary hidden" id="updInstall">Update</button>
+      </div>
+    </div>
+
     <div class="card sec" id="carSec">
       <h3>Car (saved on the ESP32)</h3>
       <p class="hint" id="carHint">Connect to change these.</p>
@@ -336,6 +392,33 @@
       <div class="sensorHead lbl"><span>Name</span><span>Unit</span><span>Scale</span><span>Dec.</span></div>
       <div id="sensorEdit"></div>
     </div>
+  </div>
+</div>
+
+<!-- Bluetooth terminal: talk to Classic Bluetooth serial (SPP) devices paired with the phone -->
+<div id="term" class="hidden" role="dialog" aria-label="Bluetooth terminal">
+  <div class="tbar">
+    <button class="tbtn secondary" id="termClose">Back</button>
+    <span class="dot" id="termDot"></span>
+    <select id="termDev" aria-label="Paired Bluetooth device"></select>
+    <button class="tbtn secondary" id="termRefresh" aria-label="Refresh paired devices">&#8635;</button>
+    <button class="tbtn primary" id="termConn">Connect</button>
+  </div>
+  <div class="tbar topts">
+    <label class="lbl" for="termEol">Line end</label>
+    <select id="termEol"><option value="none">None</option><option value="cr">CR</option><option value="lf">LF</option><option value="crlf">CR+LF</option></select>
+    <button class="chip" id="termTs">Time</button>
+    <button class="chip" id="termHex">Hex</button>
+    <button class="chip" id="termEcho">Echo</button>
+    <button class="chip" id="termEdit">Edit macros</button>
+    <button class="chip" id="termCopy">Copy</button>
+    <button class="chip" id="termClear">Clear</button>
+  </div>
+  <div id="termOut"></div>
+  <div class="macros" id="termMacros"></div>
+  <div class="tin">
+    <input id="termText" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="send" placeholder="Type, then Send">
+    <button class="tbtn primary" id="termSend">Send</button>
   </div>
 </div>
 
@@ -450,6 +533,7 @@ const SEND_HZ = 50;
 // ===================================================== app settings (this phone)
 const APP_KEY = 'esp32car.app.v1';
 const APP_DEFAULTS = {
+  term: { eol: 'crlf', ts: false, hex: false, echo: true, last: '', macros: ['Hello ESP32', 'i', 'h', '', ''] },
   mode: 'dual', deadzone: 5, expo: 30, floating: true, haptics: true, wakeLock: true, lowBatt: 20,
   sensors: [
     { name: 'Distance', unit: 'cm', scale: 1, dp: 0 },
@@ -465,6 +549,9 @@ function loadApp() {
     if (v) {
       Object.assign(base, v);
       base.sensors = APP_DEFAULTS.sensors.map((d, i) => Object.assign({}, d, (v.sensors || [])[i] || {}));
+      const vt = v.term || {};
+      base.term = Object.assign({}, APP_DEFAULTS.term, vt);
+      base.term.macros = APP_DEFAULTS.term.macros.map((m, i) => (Array.isArray(vt.macros) && typeof vt.macros[i] === 'string' ? vt.macros[i] : m));
     }
   } catch (e) { /* storage blocked: defaults */ }
   return base;
@@ -1119,6 +1206,249 @@ function renderSheet() {
 function openSheet() { renderApp(); renderCar(); renderSheet(); $('#sheet').classList.remove('hidden'); }
 function closeSheet() { $('#sheet').classList.add('hidden'); buildSensors(); if (App.t) renderSensors(App.t); applyMode(); }
 
+// ============================================================ Bluetooth terminal
+// A serial Bluetooth terminal built into the app: talks to Classic Bluetooth
+// (SPP) devices paired with the phone, e.g. firmware/BT_Announce_ID. Android app
+// only (native side: MainActivity.BtSerial) - browsers can't use Classic Bluetooth.
+const EOL = { none: '', cr: '\r', lf: '\n', crlf: '\r\n' };
+const b64ToBytes = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+const bytesToB64 = b => { let s = ''; for (const x of b) s += String.fromCharCode(x); return btoa(s); };
+const toHex = b => Array.from(b, x => x.toString(16).padStart(2, '0').toUpperCase()).join(' ');
+const clock = () => { const d = new Date(); return d.toTimeString().slice(0, 8) + '.' + String(d.getMilliseconds()).padStart(3, '0'); };
+
+const Term = {
+  state: 'idle', devices: [], subs: null, cur: null, curKind: '', decoder: new TextDecoder(), editing: false,
+  get bt() { return window.NativeBle && window.NativeBle.BtSerial; },
+  get out() { return $('#termOut'); },
+
+  init() {
+    $('#termBtn').addEventListener('click', () => this.open());
+    $('#termClose').addEventListener('click', () => $('#term').classList.add('hidden'));
+    $('#termConn').addEventListener('click', () => (this.state === 'idle' ? this.connect() : this.disconnect()));
+    $('#termRefresh').addEventListener('click', () => this.refresh());
+    $('#termSend').addEventListener('click', () => this.sendInput());
+    $('#termText').addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); this.sendInput(); } });
+    $('#termEol').addEventListener('change', e => { S.term.eol = e.target.value; saveApp(); });
+    [['#termTs', 'ts'], ['#termHex', 'hex'], ['#termEcho', 'echo']].forEach(([sel, key]) =>
+      $(sel).addEventListener('click', () => { S.term[key] = !S.term[key]; saveApp(); this.render(); }));
+    $('#termEdit').addEventListener('click', () => { this.editing = !this.editing; this.renderMacros(); this.render(); });
+    $('#termClear').addEventListener('click', () => { this.out.textContent = ''; this.cur = null; });
+    $('#termCopy').addEventListener('click', () => {
+      const p = navigator.clipboard ? navigator.clipboard.writeText(this.out.innerText) : Promise.reject();
+      p.then(() => this.sys('Log copied.'), () => this.sys('Copy is not available here.'));
+    });
+    $('#termMacros').addEventListener('click', e => {
+      const b = e.target.closest('button[data-m]');
+      if (!b) return;
+      const m = S.term.macros[b.dataset.m];
+      if (m) this.send(m); else { this.editing = true; this.renderMacros(); this.render(); }
+    });
+    $('#termMacros').addEventListener('input', e => {
+      if (e.target.dataset.m == null) return;
+      S.term.macros[e.target.dataset.m] = e.target.value; saveApp();
+    });
+    this.renderMacros(); this.render();
+  },
+  open() {
+    $('#term').classList.remove('hidden');
+    if (!this.bt) this.sys('The Bluetooth terminal works in the Android app. Browsers cannot use Classic Bluetooth.');
+    else if (!this.devices.length) this.refresh();
+    this.render();
+  },
+  async refresh() {
+    if (!this.bt) return;
+    try {
+      if (!NativeBleLink.ready) {  // asks for the "Nearby devices" permission the first time
+        await window.NativeBle.BleClient.initialize({ androidNeverForLocation: true });
+        NativeBleLink.ready = true;
+      }
+      this.devices = (await this.bt.list()).devices || [];
+    } catch (e) { this.devices = []; this.sys('Bluetooth: ' + (e.message || e)); }
+    const sel = $('#termDev');
+    sel.innerHTML = '';
+    this.devices.forEach(d => {
+      const o = document.createElement('option');
+      o.value = d.address; o.textContent = `${d.name || 'Unnamed'}  (${d.address})`;
+      sel.appendChild(o);
+    });
+    if (this.devices.some(d => d.address === S.term.last)) sel.value = S.term.last;
+    if (!this.devices.length) this.sys("No paired devices. Pair the ESP32 in the phone's Bluetooth settings, then tap the refresh button.");
+    this.render();
+  },
+  async connect() {
+    const addr = $('#termDev').value;
+    if (!this.bt || !addr) { this.sys('Pick a paired device first.'); return; }
+    const d = this.devices.find(x => x.address === addr);
+    S.term.last = addr; saveApp();
+    if (!this.subs) {
+      this.subs = [await this.bt.addListener('data', ev => this.onData(ev.data)),
+        await this.bt.addListener('disconnected', () => this.onDrop())];
+    }
+    this.state = 'connecting'; this.render();
+    this.sys(`Connecting to ${(d && d.name) || addr}...`);
+    try {
+      await this.bt.connect({ address: addr });
+      this.state = 'on'; this.decoder = new TextDecoder();
+      this.sys('Connected.'); haptic(20);
+    } catch (e) {
+      this.state = 'idle';
+      this.sys((e.message || String(e)) + ' Is the ESP32 on and running a Bluetooth serial sketch?');
+    }
+    this.render();
+  },
+  async disconnect() {
+    this.state = 'idle'; this.render();
+    try { await this.bt.disconnect(); } catch (e) { /* already closed */ }
+    this.sys('Disconnected.');
+  },
+  onDrop() {
+    if (this.state === 'idle') return;
+    this.state = 'idle'; this.render();
+    this.sys('Connection lost.'); haptic([60, 40, 60]);
+  },
+  onData(b64) {
+    const bytes = b64ToBytes(b64);
+    if (S.term.hex) this.lineOut('rx', toHex(bytes));
+    else this.stream('rx', this.decoder.decode(bytes, { stream: true }));
+  },
+  sendInput() {
+    const el = $('#termText');
+    if (el.value === '' && !EOL[S.term.eol]) return;
+    this.send(el.value); el.value = '';
+  },
+  async send(text) {
+    if (this.state !== 'on') { this.sys('Not connected.'); return; }
+    const bytes = new TextEncoder().encode(text + EOL[S.term.eol]);
+    try {
+      await this.bt.write({ data: bytesToB64(bytes) });
+      if (S.term.echo) this.lineOut('tx', S.term.hex ? toHex(bytes) : text);
+    } catch (e) { this.sys('Send failed: ' + (e.message || e)); }
+  },
+
+  // ---- output: received text continues the open line until a newline arrives
+  atEnd() { const o = this.out; return o.scrollHeight - o.scrollTop - o.clientHeight < 40; },
+  newLine(kind) {
+    const div = document.createElement('div');
+    div.className = kind;
+    if (S.term.ts) { const t = document.createElement('span'); t.className = 'ts'; t.textContent = clock(); div.appendChild(t); }
+    const span = document.createElement('span');
+    div.appendChild(span);
+    this.out.appendChild(div);
+    while (this.out.childElementCount > 1500) this.out.firstElementChild.remove();
+    return span;
+  },
+  stream(kind, text) {
+    const follow = this.atEnd();
+    text.replace(/\r/g, '').split('\n').forEach((part, i) => {
+      if (i > 0) this.cur = null;
+      if (!part) return;
+      if (!this.cur || this.curKind !== kind || !this.cur.isConnected) { this.cur = this.newLine(kind); this.curKind = kind; }
+      this.cur.textContent += part;
+    });
+    if (follow) this.out.scrollTop = this.out.scrollHeight;
+  },
+  lineOut(kind, text) {
+    const follow = this.atEnd();
+    this.cur = null;
+    this.newLine(kind).textContent = text;
+    if (follow) this.out.scrollTop = this.out.scrollHeight;
+  },
+  sys(text) { this.lineOut('sys', text); },
+
+  renderMacros() {
+    const box = $('#termMacros');
+    box.innerHTML = S.term.macros.map((m, i) => (this.editing
+      ? `<input data-m="${i}" maxlength="40" aria-label="Macro ${i + 1}" placeholder="M${i + 1}">`
+      : `<button data-m="${i}"></button>`)).join('');
+    box.querySelectorAll('[data-m]').forEach(el => {
+      const m = S.term.macros[el.dataset.m];
+      if (this.editing) el.value = m;
+      else { el.textContent = m || 'M' + (Number(el.dataset.m) + 1); el.classList.toggle('empty', !m); }
+    });
+  },
+  render() {
+    const on = this.state === 'on', busy = this.state === 'connecting';
+    $('#termDot').className = 'dot' + (on ? ' on' : busy ? ' busy' : '');
+    $('#termConn').textContent = on ? 'Disconnect' : busy ? 'Connecting...' : 'Connect';
+    $('#termConn').disabled = busy || !this.bt;
+    $('#termRefresh').disabled = !this.bt || on || busy;
+    $('#termDev').disabled = on || busy;
+    $('#termEol').value = S.term.eol;
+    $('#termTs').classList.toggle('on', S.term.ts);
+    $('#termHex').classList.toggle('on', S.term.hex);
+    $('#termEcho').classList.toggle('on', S.term.echo);
+    $('#termEdit').classList.toggle('on', this.editing);
+    $('#termBtn').classList.toggle('live', on);
+  },
+};
+
+// ============================================================ in-app update
+// The Android app looks at the repo's "apk-latest" release (built by GitHub
+// Actions). If its versionCode is higher than this app's, Update downloads the
+// APK and opens Android's installer (native side: MainActivity.Updater).
+const UPDATE_API = 'https://api.github.com/repos/Haider-Ontor/esp32-universal-remote/releases/tags/apk-latest';
+const Upd = {
+  info: null, latest: null, busy: false,
+  get up() { return window.NativeBle && window.NativeBle.Updater; },
+  async init() {
+    $('#updCheck').addEventListener('click', () => this.check(false));
+    $('#updInstall').addEventListener('click', () => this.install());
+    if (!this.up) return;
+    try { this.info = await this.up.info(); } catch (e) { return; }
+    this.render();
+    this.check(true);  // quietly, once at start
+  },
+  async check(quiet) {
+    if (!this.up || this.busy) return;
+    if (!quiet) this.status('Checking...');
+    try {
+      const r = await fetch(UPDATE_API, { headers: { Accept: 'application/vnd.github+json' }, cache: 'no-store' });
+      if (!r.ok) throw new Error('GitHub answered ' + r.status);
+      const rel = await r.json();
+      const apk = (rel.assets || []).find(a => /\.apk$/i.test(a.name));
+      const m = /versionCode:\s*(\d+)/.exec(rel.body || '') || /build (\d+)/.exec(rel.body || '');
+      if (!apk || !m) throw new Error('no APK found in the release');
+      this.latest = { code: Number(m[1]), url: apk.browser_download_url, size: apk.size };
+      if (this.newer()) {
+        this.status(`Build ${this.latest.code} is available (you have ${this.info.versionCode}).`);
+        if (quiet) App.note(`App update available (build ${this.latest.code}): Settings > App > Update.`, 'good');
+      } else if (!quiet) this.status('You have the latest version.');
+    } catch (e) {
+      if (!quiet) this.status('Could not check: ' + (e.message || e) + '. An internet connection is needed.');
+    }
+    this.render();
+  },
+  newer() { return !!(this.latest && this.info && this.latest.code > Number(this.info.versionCode)); },
+  async install() {
+    if (!this.newer() || this.busy) return;
+    if (App.t && App.t.armed) { this.status('Disarm the car first.'); return; }
+    this.busy = true; this.render();
+    this.status('Downloading...');
+    const sub = await this.up.addListener('progress', ev => this.status(ev.percent >= 0
+      ? `Downloading... ${ev.percent}%` : `Downloading... ${(ev.bytes / 1e6).toFixed(1)} MB`));
+    try {
+      await this.up.install({ url: this.latest.url });
+      this.status('Android now asks to install the update: tap Update (or Install).');
+    } catch (e) {
+      const msg = e.message || String(e);
+      this.status(msg.includes('ALLOW_INSTALLS')
+        ? 'Allow "Install unknown apps" for ESP32 Car Remote, come back, then tap Update again.' : msg);
+    }
+    sub.remove();
+    this.busy = false; this.render();
+  },
+  status(t) { $('#updStatus').textContent = t; },
+  render() {
+    $('#updVer').textContent = this.info ? `${this.info.versionName} (build ${this.info.versionCode})` : '-';
+    const newer = this.newer();
+    $('#setBtn').classList.toggle('badge', newer);
+    $('#updInstall').classList.toggle('hidden', !newer);
+    if (newer) $('#updInstall').textContent = `Update to build ${this.latest.code} (${(this.latest.size / 1e6).toFixed(1)} MB)`;
+    $('#updInstall').disabled = this.busy;
+    $('#updCheck').disabled = this.busy;
+  },
+};
+
 // ============================================================ wiring
 function bindHold(btn, fn) {  // repeat while held (trim / speed buttons)
   let timer = null, rep = null;
@@ -1188,6 +1518,9 @@ function init() {
     s[k] = (k === 'scale' || k === 'dp') ? Number(e.target.value) : e.target.value;
     saveApp();
   });
+
+  Term.init();
+  Upd.init();
 
   // full screen + landscape
   $('#fsBtn').addEventListener('click', async () => {
