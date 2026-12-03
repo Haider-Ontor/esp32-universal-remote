@@ -23,6 +23,9 @@
 - `tools/car_sim/car_sim.py` (pygame + pyserial) drives a virtual car from the ESP32's wheel output over USB.
   - It runs a top-down track with obstacles and a second car: computer driver (default), W A S D keys, or a second ESP32 with `--port2`.
   - Each car has a simulated 2S battery and an HC-SR04-style sonar.
+- **Windows app:** GitHub Actions (job `car-sim` in `.github/workflows/android-apk.yml`) packs it with PyInstaller into `ESP32-Car-Sim.exe` (one file, no Python needed) and runs a 2 s start-up test on Windows. It publishes the file on the `car-sim-latest` release; download it to the desktop and double-click.
+  - PyInstaller needs `--exclude-module pkg_resources`, otherwise the app crashes at start (a pkg_resources runtime hook).
+  - The app finds the ESP32 when it's plugged in later; **C** switches car 1 between ports and the arrow keys.
 - **Serial link** (added to `BT_App_Car`; serial command `s` / `sim 1` / `sim 0`):
   - Car → PC: `@M,<ms>,<left>,<right>,<flags>` every 20 ms (wheels −1000..1000; flags 1 armed, 2 failsafe, 4 braking, 8 phone connected, 16 centre sticks).
   - PC → car: `@B,<mV>` and `@D,<cm>` replace the battery reading and sensor slot 1 while they keep arriving (2 s timeout), so the phone app shows the simulated values.
